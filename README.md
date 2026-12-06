@@ -203,3 +203,12 @@ logs the session out or reports a bad session.
 This means another running copy of the bridge connected with the same WhatsApp session
 (for example, a local `npm start` while Render is also running). Stop the duplicate instance.
 This guard prevents two copies from reconnecting in an endless loop.
+
+### If reconnects loop with reason code `405` and no QR appears
+`405` means WhatsApp refused the handshake because the advertised WhatsApp Web client
+version was too old. It happens **before** any QR code is generated, so it looks like the
+QR feature is broken. The bridge now resolves the version from `web.whatsapp.com` (the
+live revision WhatsApp actually accepts) instead of Baileys' published constant, so this
+self-heals automatically. If you still see `405`, wait for the deploy to finish, then
+restart the service once. Do **not** run `/relink` for a `405` — the session is fine and
+does not need to be revoked.

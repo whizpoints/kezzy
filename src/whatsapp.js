@@ -1,6 +1,7 @@
 import makeWASocket, {
   DisconnectReason,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   Browsers,
   makeCacheableSignalKeyStore,
   DEFAULT_CONNECTION_CONFIG,
@@ -40,6 +41,71 @@ let lastRelinkTime = 0;
 let lastAnnounceTime = 0;
 let reconnectTimer = null;
 let reconnectAttempts = 0;
+
+// Last WhatsApp Web protocol version that we know was accepted by the server.
+// Cached so a transient failure of the live lookup does not fall back to an
+// outdated (and rejected) version on the next reconnect.
+let lastGoodWaVersion = null;
+
+function withTimeout(promise, ms, label) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} timed out`)), ms);
+    if (typeof timer.unref === 'function') timer.unref();
+    promise.then(
+      value => { clearTimeout(timer); resolve(value); },
+      err => { clearTimeout(timer); reject(err); }
+    );
+  });
+}
+
+/**
+ * Resolve the WhatsApp Web protocol version.
+ *
+ * IMPORTANT: Baileys' fetchLatestBaileysVersion() reads a version constant from
+ * the Baileys GitHub repo, NOT from WhatsApp. During a WhatsApp client rollout
+ * that constant can lag behind, and WhatsApp then refuses every handshake with
+ * statusCode 405 ("Connection Failure") before any QR code is emitted.
+ *
+ * fetchLatestWaWebVersion() scrapes the live revision from web.whatsapp.com,
+ * which is the value WhatsApp actually accepts.
+ */
+async function resolveWaVersion() {
+  // 1. Live WhatsApp Web revision (preferred).
+  try {
+    const res = await withTimeout(fetchLatestWaWebVersion(), 10000, 'WA web version lookup');
+    if (res?.version && res.isLatest !== false) {
+      lastGoodWaVersion = res.version;
+      console.log(`📡 WhatsApp Web version: ${res.version.join('.')} (live)`);
+      return res.version;
+    }
+  } catch (err) {
+    console.warn('⚠️ Live WhatsApp version lookup failed:', err.message);
+  }
+
+  // 2. Reuse the last version WhatsApp accepted in this process.
+  if (lastGoodWaVersion) {
+    console.log(`📡 WhatsApp Web version: ${lastGoodWaVersion.join('.')} (cached)`);
+    return lastGoodWaVersion;
+  }
+
+  // 3. Baileys' published constant (may be stale, better than nothing).
+  try {
+    const res = await withTimeout(fetchLatestBaileysVersion(), 8000, 'Baileys version lookup');
+    if (res?.version) {
+      console.log(`📡 WhatsApp Web version: ${res.version.join('.')} (Baileys constant)`);
+      return res.version;
+    }
+  } catch (err) {
+    console.warn('⚠️ Baileys version lookup failed:', err.message);
+  }
+
+  // 4. Last resort: a recent revision known to be accepted by WhatsApp.
+  // Baileys' bundled constant (2.3000.1043857760) is rejected with 405, so we
+  // deliberately avoid it here. Bump this if WhatsApp raises the cutoff again.
+  const fallback = [2, 3000, 1057611741];
+  console.warn(`⚠️ Could not resolve a WhatsApp Web version; using built-in fallback ${fallback.join('.')}`);
+  return fallback;
+}
 
 let connectionStatus = {
   connected: false,
@@ -1180,18 +1246,10 @@ export async function initWhatsApp({
     const { state, saveCreds } = authData;
     activeAuthCleanup = authData;
 
-    let version = [2, 3000, 1043857760];
-    try {
-      const versionPromise = fetchLatestBaileysVersion();
-      const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 4000));
-      const res = await Promise.race([versionPromise, timeoutPromise]);
-      if (res?.version) version = res.version;
-    } catch (_) {
-      console.log('⚡ Using stable fallback Baileys version');
-    }
+    const version = await resolveWaVersion();
 
     const sock = makeWASocket({
-      version,
+      ...(version ? { version } : {}),
       auth: {
         creds: state.creds,
         keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent' }))
@@ -1431,14 +1489,19 @@ export async function initWhatsApp({
         latestQrBuffer = null;
 
         const statusCode = lastDisconnect?.error?.output?.statusCode;
+        const statusMessage = lastDisconnect?.error?.message;
         connectionStatus.lastDisconnectCode = statusCode ?? null;
         const isReplaced = statusCode === DisconnectReason.connectionReplaced;
         const isLoggedOut = statusCode === DisconnectReason.loggedOut;
         const isBadSession =
           statusCode === DisconnectReason.badSession ||
           statusCode === DisconnectReason.multideviceMismatch;
+        // WhatsApp refuses the handshake with 405 when the advertised WA Web
+        // client version is too old. This is NOT a revoked session, so we must
+        // never delete the auth state for it - just retry with a fresh version.
+        const isClientTooOld = statusCode === 405;
 
-        console.log(`🔴 WhatsApp disconnected. Reason code: ${statusCode}. Replaced: ${isReplaced}. LoggedOut: ${isLoggedOut}. BadSession: ${isBadSession}`);
+        console.log(`🔴 WhatsApp disconnected. Reason code: ${statusCode}${statusMessage ? ` (${statusMessage})` : ''}. Replaced: ${isReplaced}. LoggedOut: ${isLoggedOut}. BadSession: ${isBadSession}. ClientTooOld: ${isClientTooOld}`);
 
         if (sock._isClosing) {
           return;
@@ -1510,6 +1573,17 @@ export async function initWhatsApp({
           ).catch(() => {});
 
           scheduleWaReconnect(3000);
+          return;
+        }
+
+        // WhatsApp rejected our advertised client version (405). Keep the
+        // session intact and retry with a freshly resolved live version. Use a
+        // slower backoff so we do not hammer WhatsApp if this ever recurs.
+        if (isClientTooOld) {
+          reconnectAttempts++;
+          const delay = Math.min(15000 * Math.pow(1.25, Math.max(0, reconnectAttempts - 1)), 120000);
+          console.warn(`⏳ WhatsApp rejected the client version (405). Retrying in ${Math.round(delay / 1000)}s with a freshly resolved version...`);
+          scheduleWaReconnect(delay);
           return;
         }
 
