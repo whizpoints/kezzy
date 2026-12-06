@@ -45,10 +45,17 @@ async function main() {
 
   // 1. Start Health & Decoy Blog Server Immediately (Render Web Service requirement)
   createHealthServer(
-    () => ({
-      waConnected: getWaStatus().connected,
-      user: getWaStatus().userJid
-    }),
+    () => {
+      const status = getWaStatus();
+      return {
+        waConnected: status.connected,
+        user: status.userJid,
+        needsRelink: status.needsRelink,
+        replaced: status.replaced,
+        lastDisconnectCode: status.lastDisconnectCode,
+        pendingSends: status.pendingSends
+      };
+    },
     getLatestQr
   );
 

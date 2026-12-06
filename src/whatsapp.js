@@ -25,7 +25,6 @@ import {
   updateMappingName,
   getContactsWithPhone,
   updateContactLid,
-  seedContactsFromFile,
   hasProfileCardBeenPinned
 } from './db.js';
 import { sanitizeTopicName, downloadWaMedia, getProfilePictureBuffer, unwrapWaMessage, parseVCard } from './media.js';
@@ -45,7 +44,11 @@ let reconnectAttempts = 0;
 let connectionStatus = {
   connected: false,
   userJid: null,
-  qrMessageId: null
+  qrMessageId: null,
+  needsRelink: false,
+  replaced: false,
+  lastDisconnectCode: null,
+  connectedAt: null
 };
 
 export function getLatestQr() {
@@ -62,6 +65,303 @@ const msgRetryCounterCache = new NodeCache();
 export const rawMessageCache = new NodeCache({ stdTTL: 86400, maxKeys: 5000 });
 export const botSentMessageIds = new Set();
 export const processedUpsertMessageIds = new Set();
+
+// ================= OUTBOUND SEND QUEUE ================= //
+// Messages sent from Telegram while WhatsApp is reconnecting are queued here
+// instead of failing with "Connection Closed". The queue is flushed automatically
+// as soon as the WhatsApp socket is open again.
+const OUTBOUND_QUEUE_LIMIT = 200;
+const OUTBOUND_QUEUE_TTL_MS = Math.max(
+  30000,
+  Number(process.env.WA_SEND_QUEUE_TIMEOUT_MS) || 120000
+);
+
+const outboundQueue = [];
+let isFlushingOutbound = false;
+
+function normalizeDestinations(jids) {
+  const list = Array.isArray(jids) ? jids : [jids];
+  return Array.from(new Set(list.filter(Boolean).map(jid => String(jid))));
+}
+
+/**
+ * A socket can report `connected` in our status while the underlying WebSocket
+ * has already started closing. Always verify both before sending.
+ */
+export function isWaSocketOpen(sock = sockInstance) {
+  if (!sock || !connectionStatus.connected) return false;
+  try {
+    const ws = sock.ws;
+    if (!ws) return false;
+    if (typeof ws.isOpen === 'boolean') return ws.isOpen;
+    if (typeof ws.readyState === 'number') return ws.readyState === 1; // WebSocket.OPEN
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+export function isWaConnected() {
+  return isWaSocketOpen();
+}
+
+export function getOutboundQueueSize() {
+  return outboundQueue.length;
+}
+
+function getDisconnectStatusCode(err) {
+  return err?.output?.statusCode ?? err?.data?.statusCode ?? err?.statusCode ?? null;
+}
+
+function isConnectionClosedError(err) {
+  const message = String(err?.message || err || '');
+  const code = getDisconnectStatusCode(err);
+  return (
+    message.includes('Connection Closed') ||
+    message.includes('Connection closed') ||
+    message.includes('Connection Terminated') ||
+    message.includes('Socket Error') ||
+    message.includes('ECONNRESET') ||
+    message.includes('EPIPE') ||
+    code === DisconnectReason.connectionClosed ||
+    code === DisconnectReason.connectionLost ||
+    code === DisconnectReason.unavailableService
+  );
+}
+
+function isTransientSendError(err) {
+  const message = String(err?.message || err || '');
+  const code = getDisconnectStatusCode(err);
+  return (
+    isConnectionClosedError(err) ||
+    message.includes('Timed Out') ||
+    message.includes('timed out') ||
+    code === 408 ||
+    code === 503
+  );
+}
+
+function settleQueueEntry(entry, err, result) {
+  if (!entry || entry.settled) return;
+  entry.settled = true;
+  if (entry.timer) {
+    clearTimeout(entry.timer);
+    entry.timer = null;
+  }
+  if (err) entry.reject(err);
+  else entry.resolve(result);
+}
+
+async function attemptWaSend(sock, destinations, buildPayload, options = {}) {
+  let lastErr = null;
+
+  for (const destJid of destinations) {
+    // Retry once on a transient timeout (not on a closed socket: that is queued).
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const payload = typeof buildPayload === 'function' ? buildPayload() : buildPayload;
+        return await sock.sendMessage(destJid, payload, options);
+      } catch (err) {
+        lastErr = err;
+
+        if (isConnectionClosedError(err)) {
+          throw err;
+        }
+
+        if (isTransientSendError(err) && attempt === 0) {
+          console.log(`WhatsApp send timed out to ${destJid}; retrying once...`);
+          await new Promise(resolve => setTimeout(resolve, 1200));
+          continue;
+        }
+
+        // A quoted reply can fail if the original message is unavailable.
+        // Fall back to sending the same payload without the quote.
+        if (options?.quoted) {
+          try {
+            const payload = typeof buildPayload === 'function' ? buildPayload() : buildPayload;
+            return await sock.sendMessage(destJid, payload);
+          } catch (quoteErr) {
+            lastErr = quoteErr;
+            if (isConnectionClosedError(quoteErr)) throw quoteErr;
+          }
+        }
+        break;
+      }
+    }
+
+    console.warn(`Failed sending to ${destJid}:`, lastErr?.message || lastErr);
+  }
+
+  throw lastErr || new Error('WhatsApp did not accept the message');
+}
+
+function removeQueueEntry(entry) {
+  const index = outboundQueue.indexOf(entry);
+  if (index !== -1) outboundQueue.splice(index, 1);
+}
+
+function enqueueWaSend(destinations, buildPayload, options, timeoutMs, onQueued) {
+  if (outboundQueue.length >= OUTBOUND_QUEUE_LIMIT) {
+    return Promise.reject(new Error('WhatsApp is reconnecting and the outbound queue is full. Please retry shortly.'));
+  }
+
+  return new Promise((resolve, reject) => {
+    const entry = {
+      destinations,
+      buildPayload,
+      options,
+      resolve,
+      reject,
+      queuedAt: Date.now(),
+      expiresAt: Date.now() + Math.max(30000, timeoutMs),
+      settled: false,
+      timer: null
+    };
+
+    entry.timer = setTimeout(() => {
+      removeQueueEntry(entry);
+      settleQueueEntry(entry, new Error(
+        'WhatsApp is still reconnecting, so the message could not be delivered in time. Please send it again once the connection is restored.'
+      ));
+    }, Math.max(30000, timeoutMs));
+    if (typeof entry.timer.unref === 'function') entry.timer.unref();
+
+    outboundQueue.push(entry);
+    console.log(`⏳ WhatsApp offline: queued outgoing message to ${destinations.join(', ')} (${outboundQueue.length} pending)`);
+
+    if (typeof onQueued === 'function') {
+      try {
+        onQueued(outboundQueue.length);
+      } catch (_) {}
+    }
+  });
+}
+
+/**
+ * Send a WhatsApp message with automatic queueing while the socket is down.
+ *
+ * @param {string|string[]} jids One or more candidate JIDs (first working one wins)
+ * @param {Function|object} buildPayload Payload builder (called once per attempt)
+ * @param {object} options Baileys send options (e.g. { quoted })
+ * @param {object} behavior { queue, timeoutMs, onQueued }
+ * @returns {Promise<object>} The sent Baileys message
+ */
+export function sendWaMessage(jids, buildPayload, options = {}, behavior = {}) {
+  const destinations = normalizeDestinations(jids);
+  if (destinations.length === 0) {
+    return Promise.reject(new Error('No WhatsApp destination JID was provided'));
+  }
+
+  const {
+    queue = true,
+    timeoutMs = OUTBOUND_QUEUE_TTL_MS,
+    onQueued = null,
+    onDelivered = null,
+    onFailed = null,
+    waitForQueue = true
+  } = behavior || {};
+
+  // When waitForQueue is false, return a lightweight "queued" marker right away
+  // so a slow WhatsApp reconnect does not block Telegram update processing.
+  const enqueueAndReturn = () => {
+    const pending = enqueueWaSend(destinations, buildPayload, options, timeoutMs, onQueued);
+    if (waitForQueue) return pending;
+
+    pending
+      .then(result => {
+        if (typeof onDelivered === 'function') {
+          try { onDelivered(result); } catch (_) {}
+        }
+      })
+      .catch(err => {
+        if (typeof onFailed === 'function') {
+          try { onFailed(err); } catch (_) {}
+        }
+      });
+
+    return Promise.resolve({ __queued: true, destinations });
+  };
+
+  const sock = sockInstance;
+  if (isWaSocketOpen(sock)) {
+    return attemptWaSend(sock, destinations, buildPayload, options).catch(err => {
+      // The socket closed between our readiness check and sendMessage().
+      // Queue the message instead of surfacing "Connection Closed" to the user.
+      if (queue && isConnectionClosedError(err)) {
+        return enqueueAndReturn();
+      }
+      throw err;
+    });
+  }
+
+  if (!queue) {
+    return Promise.reject(new Error('WhatsApp is not connected right now'));
+  }
+
+  return enqueueAndReturn();
+}
+
+export async function flushWaSendQueue() {
+  if (isFlushingOutbound || outboundQueue.length === 0) return;
+  if (!isWaSocketOpen()) return;
+
+  isFlushingOutbound = true;
+  try {
+    while (outboundQueue.length > 0 && isWaSocketOpen()) {
+      const entry = outboundQueue[0];
+
+      if (entry.settled) {
+        outboundQueue.shift();
+        continue;
+      }
+
+      if (Date.now() > entry.expiresAt) {
+        outboundQueue.shift();
+        settleQueueEntry(entry, new Error(
+          'WhatsApp reconnection took too long, so the queued message expired. Please send it again.'
+        ));
+        continue;
+      }
+
+      try {
+        const sock = sockInstance;
+        const result = await attemptWaSend(sock, entry.destinations, entry.buildPayload, entry.options);
+        outboundQueue.shift();
+        settleQueueEntry(entry, null, result);
+        console.log(`✅ Delivered queued WhatsApp message to ${entry.destinations.join(', ')} (${outboundQueue.length} remaining)`);
+      } catch (err) {
+        if (isConnectionClosedError(err) || !isWaSocketOpen()) {
+          console.log('⏳ WhatsApp dropped again while flushing the outbound queue; will retry on next connection.');
+          break;
+        }
+
+        outboundQueue.shift();
+        settleQueueEntry(entry, err);
+        console.warn(`⚠️ Queued message rejected by WhatsApp: ${err.message}`);
+      }
+    }
+  } finally {
+    isFlushingOutbound = false;
+  }
+}
+
+// Periodically expire stale queue entries and retry when the socket is back.
+const outboundQueueSweeper = setInterval(() => {
+  const now = Date.now();
+  for (let i = outboundQueue.length - 1; i >= 0; i--) {
+    const entry = outboundQueue[i];
+    if (entry.settled || now > entry.expiresAt) {
+      outboundQueue.splice(i, 1);
+      settleQueueEntry(entry, new Error(
+        'WhatsApp reconnection took too long, so the queued message expired. Please send it again.'
+      ));
+    }
+  }
+  if (outboundQueue.length > 0 && isWaSocketOpen()) {
+    flushWaSendQueue().catch(() => {});
+  }
+}, 15000);
+if (typeof outboundQueueSweeper.unref === 'function') outboundQueueSweeper.unref();
 
 /**
  * Record message sent from Telegram to prevent echo and allow retry re-encryption
@@ -91,7 +391,10 @@ export function getWaSocket() {
 }
 
 export function getWaStatus() {
-  return connectionStatus;
+  return {
+    ...connectionStatus,
+    pendingSends: outboundQueue.length
+  };
 }
 
 export function getAuthCleanup() {
@@ -836,6 +1139,20 @@ export async function initWhatsApp({
   }
   isInitializingWa = true;
 
+  // Reconnect scheduler that also survives failed initialization attempts
+  // (for example a temporary Turso/network error while reconnecting).
+  const scheduleWaReconnect = (delay) => {
+    if (reconnectTimer) return;
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      initWhatsApp({ client, sessionId, bot, groupId, generalTopicId }).catch(err => {
+        console.warn('WhatsApp re-initialization failed; will retry:', err.message);
+        reconnectAttempts = Math.min(reconnectAttempts + 1, 10);
+        scheduleWaReconnect(Math.min(3000 * Math.pow(1.5, reconnectAttempts - 1), 30000));
+      });
+    }, delay);
+  };
+
   try {
     // Ensure previous socket is cleanly terminated before creating a new one
     if (sockInstance) {
@@ -968,6 +1285,7 @@ export async function initWhatsApp({
       // Handle QR code generation for linking
       if (qr) {
         console.log('⚡ New WhatsApp QR Code generated');
+        connectionStatus.needsRelink = true;
         latestQrString = qr;
 
         try {
@@ -1044,12 +1362,23 @@ export async function initWhatsApp({
       }
 
       if (connection === 'open') {
+        if (reconnectTimer) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
         reconnectAttempts = 0;
         connectionStatus.connected = true;
-        connectionStatus.userJid = sock.user.id;
+        connectionStatus.userJid = sock.user?.id || connectionStatus.userJid;
+        connectionStatus.needsRelink = false;
+        connectionStatus.replaced = false;
+        connectionStatus.lastDisconnectCode = null;
+        connectionStatus.connectedAt = Date.now();
         latestQrString = null;
         latestQrBuffer = null;
-        console.log('✅ WhatsApp connection opened successfully as:', sock.user.id);
+        console.log('✅ WhatsApp connection opened successfully as:', connectionStatus.userJid);
+
+        // Deliver anything the user sent from Telegram while we were reconnecting.
+        flushWaSendQueue().catch(err => console.warn('Outbound queue flush error:', err.message));
 
         if (connectionStatus.qrMessageId) {
           try {
@@ -1097,32 +1426,71 @@ export async function initWhatsApp({
 
       if (connection === 'close') {
         connectionStatus.connected = false;
+        connectionStatus.connectedAt = null;
         latestQrString = null;
         latestQrBuffer = null;
+
         const statusCode = lastDisconnect?.error?.output?.statusCode;
+        connectionStatus.lastDisconnectCode = statusCode ?? null;
         const isReplaced = statusCode === DisconnectReason.connectionReplaced;
         const isLoggedOut = statusCode === DisconnectReason.loggedOut;
+        const isBadSession =
+          statusCode === DisconnectReason.badSession ||
+          statusCode === DisconnectReason.multideviceMismatch;
 
-        console.log(`🔴 WhatsApp disconnected. Reason code: ${statusCode}. Replaced: ${isReplaced}. LoggedOut: ${isLoggedOut}`);
+        console.log(`🔴 WhatsApp disconnected. Reason code: ${statusCode}. Replaced: ${isReplaced}. LoggedOut: ${isLoggedOut}. BadSession: ${isBadSession}`);
 
         if (sock._isClosing) {
           return;
         }
 
-        // If connection was replaced by a newer session, do NOT reconnect in loop
-        if (isReplaced) {
-          console.log('⚠️ Connection replaced by another session. Halting old socket.');
-          return;
-        }
+        // CRITICAL: never leave a dead socket in the global slot. If we do,
+        // every Telegram -> WhatsApp send fails with "Connection Closed".
+        sock._isClosing = true;
+        if (sockInstance === sock) sockInstance = null;
+        try {
+          sock.ev.removeAllListeners();
+        } catch (_) {}
 
         if (reconnectTimer) {
           clearTimeout(reconnectTimer);
           reconnectTimer = null;
         }
 
-        if (isLoggedOut) {
-          console.log('🔴 WhatsApp session logged out / expired. Generating fresh QR code...');
+        // Stop and flush the old auth adapter before any session reset so it
+        // cannot re-insert stale keys after we delete the session.
+        const stopAuthAdapter = async () => {
+          if (!activeAuthCleanup) return;
+          try {
+            if (typeof activeAuthCleanup.cleanup === 'function') {
+              await activeAuthCleanup.cleanup();
+            } else if (typeof activeAuthCleanup === 'function') {
+              await activeAuthCleanup();
+            }
+          } catch (_) {}
+          activeAuthCleanup = null;
+        };
+
+        // If the connection was replaced by a newer session (for example a
+        // second copy of the bridge), do not reconnect in a loop. The other
+        // instance is now responsible for this WhatsApp account.
+        if (isReplaced) {
+          connectionStatus.replaced = true;
+          connectionStatus.needsRelink = false;
+          await stopAuthAdapter();
+          console.log('⚠️ Connection replaced by another copy of the bridge. This instance will stay idle to avoid a reconnect loop.');
+          return;
+        }
+
+        connectionStatus.replaced = false;
+
+        // Logged out or corrupt session: link again with a fresh QR, but keep
+        // every Telegram topic, mapping, contact and message history intact.
+        if (isLoggedOut || isBadSession) {
+          connectionStatus.needsRelink = true;
           hasAnnouncedConnected = false;
+          console.log('🔴 WhatsApp session is no longer valid. Generating a fresh QR code (topics and history preserved)...');
+          await stopAuthAdapter();
           try {
             await client.execute({
               sql: 'DELETE FROM wa_auth_sessions WHERE session_id = ?',
@@ -1132,16 +1500,16 @@ export async function initWhatsApp({
 
           await bot.telegram.sendMessage(
             groupId,
-            '⚠️ <b>WhatsApp Logged Out:</b> Generating a fresh QR code...',
+            '⚠️ <b>WhatsApp needs to be linked again.</b>\n\n' +
+            '• A fresh QR code is being generated in the General topic.\n' +
+            '• All Telegram topics, chats and message history are preserved.\n' +
+            '• Messages sent here meanwhile are queued and delivered after reconnection.',
             getTopicExtra(generalTopicId, {
               parse_mode: 'HTML'
             })
           ).catch(() => {});
 
-          reconnectTimer = setTimeout(() => {
-            reconnectTimer = null;
-            initWhatsApp({ client, sessionId, bot, groupId, generalTopicId });
-          }, 3000);
+          scheduleWaReconnect(3000);
           return;
         }
 
@@ -1149,10 +1517,7 @@ export async function initWhatsApp({
         reconnectAttempts++;
         const delay = Math.min(3000 * Math.pow(1.5, reconnectAttempts - 1), 15000);
         console.log(`🔄 Attempting WhatsApp reconnection in ${Math.round(delay / 1000)}s (attempt ${reconnectAttempts})...`);
-        reconnectTimer = setTimeout(() => {
-          reconnectTimer = null;
-          initWhatsApp({ client, sessionId, bot, groupId, generalTopicId });
-        }, delay);
+        scheduleWaReconnect(delay);
       }
     });
 
@@ -2342,7 +2707,7 @@ export async function relinkWhatsApp({ client, sessionId = 'main_wa_session', bo
   isRelinkingWa = true;
   lastRelinkTime = now;
 
-  console.log('🔄 Performing 100% full reset: deleting contacts, forum topics, and sessions...');
+  console.log('🔄 Relinking WhatsApp safely (Telegram topics, mappings, contacts and history are preserved)...');
 
   // 1. Cancel any pending reconnect timer
   if (reconnectTimer) {
@@ -2374,54 +2739,36 @@ export async function relinkWhatsApp({ client, sessionId = 'main_wa_session', bo
   hasAnnouncedConnected = false;
   connectionStatus.connected = false;
   connectionStatus.userJid = null;
+  connectionStatus.needsRelink = true;
+  connectionStatus.replaced = false;
   latestQrString = null;
   latestQrBuffer = null;
   storageTopicId = null;
   reconnectAttempts = 0;
 
-  // 3. Delete all Telegram Forum Topics (except General Topic 1)
-  try {
-    const allMappings = await getAllMappings();
-    console.log(`🧹 Deleting ${allMappings.length} existing Telegram forum topics...`);
-    for (const m of allMappings) {
-      const tid = Number(m.tg_topic_id);
-      if (tid && tid > 1) {
-        try {
-          await bot.telegram.deleteForumTopic(groupId, tid);
-          await new Promise(r => setTimeout(r, 250)); // Respect Telegram rate limits
-        } catch (err) {
-          console.warn(`Could not delete topic ${tid}:`, err.message);
-        }
-      }
-    }
-  } catch (err) {
-    console.warn('Error deleting existing Telegram topics:', err.message);
-  }
-
-  // 4. Reset WhatsApp session and topics, but preserve and verify address book
+  // 3. Clear ONLY the WhatsApp authentication session.
+  // Telegram topics, chat mappings, contacts and message history are kept:
+  // after re-linking, messages resume in the exact same topics with no data loss.
   try {
     await client.execute({
       sql: 'DELETE FROM wa_auth_sessions WHERE session_id = ?',
       args: [sessionId]
     });
-    await client.execute('DELETE FROM chat_mappings');
-    await client.execute('DELETE FROM message_history');
-    await seedContactsFromFile();
-    console.log('✅ Session and topics reset; contacts address book verified and preserved.');
+    console.log('✅ WhatsApp auth session cleared. All Telegram topics, mappings, contacts and history were preserved.');
   } catch (err) {
-    console.warn('Error clearing Turso tables on relink:', err.message);
+    console.warn('Error clearing WhatsApp auth session on relink:', err.message);
   }
 
-  // 5. Notify user in Telegram General Topic
+  // 4. Notify user in Telegram General Topic
   try {
     await retryTelegramCall(async () => {
       await bot.telegram.sendMessage(
         groupId,
-        '🔄 <b>Fresh Relink Initialized:</b>\n\n' +
-        '• WhatsApp session and forum topics have been reset.\n' +
-        '• Address book contacts are preserved.\n' +
+        '🔄 <b>WhatsApp Re-link Started (Safe Mode):</b>\n\n' +
+        '• Only the WhatsApp login session was reset.\n' +
+        '• ✅ All Telegram topics, chats, mappings and message history are preserved.\n' +
         '• Generating a fresh pairing QR code below.\n\n' +
-        '📱 Scan the QR code in <b>WhatsApp > Linked Devices</b> to link fresh.\n' +
+        '📱 Scan the QR code in <b>WhatsApp > Linked Devices</b>.\n' +
         '🌐 <b>Live Web View:</b> https://kezzy.onrender.com/qr',
         getTopicExtra(generalTopicId, { parse_mode: 'HTML' })
       );
@@ -2430,9 +2777,10 @@ export async function relinkWhatsApp({ client, sessionId = 'main_wa_session', bo
     console.warn('Could not send relink status notice to Telegram:', err.message);
   }
 
-  // 6. Launch completely fresh WhatsApp connection
+  // 5. Launch a fresh WhatsApp connection (same Telegram hooks, same topics)
   setTimeout(() => {
     isRelinkingWa = false;
-    initWhatsApp({ client, sessionId, bot, groupId, generalTopicId });
+    initWhatsApp({ client, sessionId, bot, groupId, generalTopicId })
+      .catch(err => console.warn('WhatsApp re-initialization after relink failed:', err.message));
   }, 1500);
 }

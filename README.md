@@ -162,3 +162,44 @@ npm start
    - The bot checks WhatsApp, verifies the number, creates the topic `Alex`, and lets you start typing.
 5. **Admin-Only Groups:**
    - If an announcement-only group is detected where you are not an admin, the bot locks the topic (`🔒 [Read-Only]`) and notifies you if you try to send.
+
+---
+
+## 🛡️ Reliability & Data Safety
+
+### Automatic outbound queue (fixes "Connection Closed")
+If WhatsApp briefly drops its WebSocket, messages you send from Telegram are now placed in an
+in-memory outbound queue instead of failing with `Connection Closed`. As soon as the socket is
+open again, the queue is delivered automatically. The bot posts a `⏳ WhatsApp is reconnecting`
+notice once per message so you know it was queued.
+
+Queue settings (optional):
+
+```env
+# How long a queued message waits for the connection (default: 120000 ms)
+WA_SEND_QUEUE_TIMEOUT_MS=120000
+```
+
+### Safe re-link (`/relink`)
+`/relink` (or `/reset`) now resets **only the WhatsApp login session**. It never deletes
+Telegram topics, chat mappings, contacts or message history. After scanning the new QR code,
+messages continue in the exact same topics. This is also what happens automatically if WhatsApp
+logs the session out or reports a bad session.
+
+> A full wipe is intentionally not available from a chat command, so a mistyped command can
+> never destroy your existing Telegram archive.
+
+### Useful commands
+| Command | Description |
+| --- | --- |
+| `/status` | Connection state, account, queued message count and last disconnect code |
+| `/sync` | Re-read WhatsApp contacts/groups and refresh topic names |
+| `/sync_groups` | Import all participating WhatsApp groups |
+| `/relink` | Safe re-link: new QR, all topics and history preserved |
+| `/search <name>` | Find a synced contact and open its topic |
+| `/chat <phone> [name]` | Create/open a WhatsApp chat topic |
+
+### If `/status` shows "Replaced by another instance"
+This means another running copy of the bridge connected with the same WhatsApp session
+(for example, a local `npm start` while Render is also running). Stop the duplicate instance.
+This guard prevents two copies from reconnecting in an endless loop.

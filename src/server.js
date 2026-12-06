@@ -25,7 +25,11 @@ export function createHealthServer(getStatus, getQrData) {
       uptime: Math.floor(process.uptime()),
       waConnected: !!status.waConnected,
       user: status.user || null,
-      hasQr: !!qrInfo.qrString
+      hasQr: !!qrInfo.qrString,
+      needsRelink: !!status.needsRelink,
+      replaced: !!status.replaced,
+      lastDisconnectCode: status.lastDisconnectCode ?? null,
+      pendingSends: status.pendingSends || 0
     });
   });
 
@@ -48,6 +52,14 @@ export function createHealthServer(getStatus, getQrData) {
     const cleanUser = status.user ? status.user.split(':')[0] : '';
     const isConnected = !!status.waConnected;
     const hasQr = !!qrInfo.qrString;
+    const needsRelink = !!status.needsRelink;
+    const replaced = !!status.replaced;
+    const pendingSends = status.pendingSends || 0;
+    const waitingText = replaced
+      ? 'Another copy of the bridge is already connected to this WhatsApp session. Stop the duplicate instance.'
+      : needsRelink
+        ? 'Generating WhatsApp pairing QR code...'
+        : 'Reconnecting to WhatsApp...';
 
     const html = `<!DOCTYPE html>
 <html lang="en">
@@ -205,6 +217,7 @@ export function createHealthServer(getStatus, getQrData) {
             </div>
             <p style="font-size: 0.95rem; color: var(--text);">Account: <b>+${cleanUser}</b></p>
             <p style="font-size: 0.85rem; color: var(--text-muted); margin-top: 0.5rem;">Bridge is active and routing messages.</p>
+            ${pendingSends > 0 ? `<p style="font-size: 0.85rem; color: #eab308; margin-top: 0.5rem;">${pendingSends} message(s) queued for delivery.</p>` : ''}
           </div>
         `
           : hasQr
@@ -225,8 +238,9 @@ export function createHealthServer(getStatus, getQrData) {
         `
           : `
           <div style="padding: 2rem 0;">
-            <div class="spinner"></div>
-            <p style="font-size: 0.9rem; color: var(--text-muted);">Generating WhatsApp pairing QR code...</p>
+            ${replaced ? '' : '<div class="spinner"></div>'}
+            <p style="font-size: 0.9rem; color: var(--text-muted);">${waitingText}</p>
+            ${pendingSends > 0 ? `<p style="font-size: 0.85rem; color: #eab308; margin-top: 0.5rem;">${pendingSends} message(s) queued for delivery.</p>` : ''}
           </div>
         `
       }

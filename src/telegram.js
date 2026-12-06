@@ -14,7 +14,13 @@ import {
   getContact
 } from './db.js';
 import { formatToWhatsAppJid, sanitizeTopicName, downloadTelegramFile, getProfilePictureBuffer, escapeHtml } from './media.js';
-import { recordBotSentMessage, syncContactsAndTopics, syncAllGroups } from './whatsapp.js';
+import {
+  recordBotSentMessage,
+  syncContactsAndTopics,
+  syncAllGroups,
+  sendWaMessage,
+  isWaSocketOpen
+} from './whatsapp.js';
 
 let botInstance = null;
 let currentGroupId = null;
@@ -155,7 +161,7 @@ export function initTelegramBot({ botToken, groupId, generalTopicId = 1, getWaSo
       '• <code>/chat &lt;phone&gt; [name]</code> - Start a new WhatsApp chat\n' +
       '• <code>/search &lt;query&gt;</code> - Search synced WhatsApp contacts\n' +
       '• <code>/status</code> - Check WhatsApp connection & statistics\n' +
-      '• <code>/relink</code> - Reset session & re-sync 31 days with full photos/docs\n' +
+      '• <code>/relink</code> - Re-link WhatsApp safely (keeps all topics & chats)\n' +
       '• <code>/help</code> - Show this guide',
       getReplyExtra(ctx, {
         parse_mode: 'HTML'
@@ -168,7 +174,7 @@ export function initTelegramBot({ botToken, groupId, generalTopicId = 1, getWaSo
       '📖 <b>How to Use:</b>\n\n' +
       '1. <b>Add/Sync Contact:</b> Inside any topic, type <code>/addcontact Alex 254712345678</code> or <code>/addcontact Alex</code>. It saves the contact to your database and updates the topic title.\n' +
       '2. <b>Sync All Groups:</b> Type <code>/sync_groups</code> to import all your WhatsApp groups into topics with photos.\n' +
-      '3. <b>Re-sync 31 Days with Media:</b> Type <code>/relink</code> to get a fresh QR code that re-downloads your 31-day history with real photos, documents, and voice notes.\n' +
+      '3. <b>Safe Re-link:</b> Type <code>/relink</code> to get a fresh QR code. Only the WhatsApp login session is reset — every Telegram topic, chat and message is preserved.\n' +
       '4. <b>Rename Topic:</b> Inside any topic, type <code>/rename New Name (+Phone)</code>.\n' +
       '5. <b>Start a chat:</b> Type <code>/chat 254712345678 Alex</code> in General topic.\n' +
       '6. <b>Replying:</b> Simply type text, attach files, photos, or voice notes inside any topic.',
@@ -320,8 +326,8 @@ export function initTelegramBot({ botToken, groupId, generalTopicId = 1, getWaSo
 
   bot.command('sync_groups', async (ctx) => {
     const sock = getWaSocket();
-    if (!sock) {
-      return ctx.reply('🔴 WhatsApp is not connected. Please wait for reconnection.', getReplyExtra(ctx));
+    if (!sock || !isWaSocketOpen()) {
+      return ctx.reply('🔴 WhatsApp is reconnecting. Please wait a few seconds and try again.', getReplyExtra(ctx));
     }
     await ctx.reply('⏳ <b>Syncing all WhatsApp groups...</b>\nFetching all participating groups and creating forum topics...', getReplyExtra(ctx, { parse_mode: 'HTML' }));
     try {
@@ -340,8 +346,8 @@ export function initTelegramBot({ botToken, groupId, generalTopicId = 1, getWaSo
 
   bot.command(['sync', 'update_topics'], async (ctx) => {
     const sock = getWaSocket();
-    if (!sock) {
-      return ctx.reply('🔴 WhatsApp is not connected. Please wait for reconnection.', getReplyExtra(ctx));
+    if (!sock || !isWaSocketOpen()) {
+      return ctx.reply('🔴 WhatsApp is reconnecting. Please wait a few seconds and try again.', getReplyExtra(ctx));
     }
     await ctx.reply('⏳ <b>Syncing contacts, groups, and updating forum topics...</b>', getReplyExtra(ctx, { parse_mode: 'HTML' }));
     try {
@@ -388,13 +394,21 @@ export function initTelegramBot({ botToken, groupId, generalTopicId = 1, getWaSo
 
   bot.command('status', async (ctx) => {
     const status = getWaStatus();
-    const sock = getWaSocket();
-    const isConnected = !!(sock && status.connected);
+    const isConnected = isWaSocketOpen();
+    const stateLabel = isConnected
+      ? '🟢 Connected'
+      : status.needsRelink
+        ? '🟡 Waiting for QR link'
+        : status.replaced
+          ? '🟠 Replaced by another instance'
+          : '🔴 Reconnecting';
 
     await ctx.reply(
       `📊 <b>System Status</b>\n\n` +
-      `• <b>WhatsApp Connection:</b> ${isConnected ? '🟢 Connected' : '🔴 Disconnected'}\n` +
+      `• <b>WhatsApp Connection:</b> ${stateLabel}\n` +
       `• <b>Account:</b> ${status.userJid || 'Not logged in'}\n` +
+      `• <b>Queued outgoing messages:</b> ${status.pendingSends || 0}\n` +
+      `• <b>Last disconnect code:</b> ${status.lastDisconnectCode ?? '—'}\n` +
       `• <b>Uptime:</b> ${Math.floor(process.uptime())} seconds\n` +
       `• <b>Supergroup ID:</b> <code>${currentGroupId}</code>`,
       getReplyExtra(ctx, {
@@ -410,7 +424,7 @@ export function initTelegramBot({ botToken, groupId, generalTopicId = 1, getWaSo
       return;
     }
     if (onRelink) {
-      await ctx.reply('🔄 <b>Reset Initialized:</b> Resetting session and topics while preserving all address book contacts. Generating a fresh QR code...', getReplyExtra(ctx, { parse_mode: 'HTML' }));
+      await ctx.reply('🔄 <b>Safe Re-link Initialized:</b> Only the WhatsApp login session will be reset. All Telegram topics, chats, mappings and message history are preserved. Generating a fresh QR code...', getReplyExtra(ctx, { parse_mode: 'HTML' }));
       await onRelink();
     }
   });
@@ -469,8 +483,8 @@ export function initTelegramBot({ botToken, groupId, generalTopicId = 1, getWaSo
 
     const cleanGroupId = currentGroupId.replace('-100', '');
     const sock = getWaSocket();
-    if (!sock) {
-      return ctx.reply('❌ WhatsApp is currently disconnected. Please wait for reconnection.', getReplyExtra(ctx));
+    if (!sock || !isWaSocketOpen()) {
+      return ctx.reply('❌ WhatsApp is currently reconnecting. Please wait a few seconds and try again.', getReplyExtra(ctx));
     }
 
     // 1. Verify existence on WhatsApp
@@ -775,11 +789,28 @@ export function initTelegramBot({ botToken, groupId, generalTopicId = 1, getWaSo
       );
     }
 
-    const sock = getWaSocket();
-    if (!sock) {
-      return ctx.reply('🔴 WhatsApp is not connected. Message could not be sent.', {
-        message_thread_id: topicId
-      });
+    const waStatus = getWaStatus();
+    if (waStatus.replaced && !isWaSocketOpen()) {
+      return ctx.reply(
+        '🟠 <b>This bridge instance is idle.</b>\n\n' +
+        'Another copy of the bridge is connected to the same WhatsApp session. ' +
+        'Stop the duplicate instance (for example a local <code>npm start</code>), or use <code>/relink</code> to take over here.',
+        {
+          message_thread_id: topicId,
+          parse_mode: 'HTML'
+        }
+      );
+    }
+    if (waStatus.needsRelink && !isWaSocketOpen()) {
+      return ctx.reply(
+        '🟡 <b>WhatsApp is not linked right now.</b>\n\n' +
+        'Scan the QR code in the General topic to link it again. ' +
+        'Your Telegram topics and chats are safe and will resume automatically after linking.',
+        {
+          message_thread_id: topicId,
+          parse_mode: 'HTML'
+        }
+      );
     }
 
     // Target WhatsApp JID: Direct chats should use their active mapped JID (LID or phone)
@@ -825,50 +856,87 @@ export function initTelegramBot({ botToken, groupId, generalTopicId = 1, getWaSo
       } catch (_) {}
     }
 
-    // Helper for transient timeout retry when sending to WhatsApp
-    const sendWithWaRetry = async (fn, maxRetries = 2) => {
-      for (let attempt = 0; attempt <= maxRetries; attempt++) {
-        try {
-          return await fn();
-        } catch (err) {
-          const isTimeout = err.message?.includes('Timed Out') || err.output?.statusCode === 408;
-          if (isTimeout && attempt < maxRetries) {
-            console.log(`WhatsApp send timed out (attempt ${attempt + 1}/${maxRetries}). Retrying...`);
-            await new Promise(r => setTimeout(r, 1200));
-            continue;
-          }
-          throw err;
+    // Tell the user once if their message had to be queued during a reconnect.
+    let queueNoticeSent = false;
+    const notifyQueued = (pendingCount) => {
+      if (queueNoticeSent) return;
+      queueNoticeSent = true;
+      ctx.telegram.sendMessage(
+        ctx.chat.id,
+        `⏳ <b>WhatsApp is reconnecting.</b>\n` +
+        `Your message is queued (#${pendingCount}) and will be delivered automatically as soon as the connection is restored.`,
+        {
+          message_thread_id: topicId,
+          reply_to_message_id: msg.message_id,
+          parse_mode: 'HTML'
         }
+      ).catch(() => {});
+    };
+
+    const inferOutgoingMediaType = () => {
+      if (msg.photo) return 'image';
+      if (msg.document) return 'document';
+      if (msg.voice) return 'voice';
+      if (msg.audio) return 'audio';
+      if (msg.video) return 'video';
+      if (msg.animation) return 'animation';
+      if (msg.sticker) return 'sticker';
+      if (msg.contact) return 'contact';
+      return 'text';
+    };
+
+    // Persist a message that was delivered later from the outbound queue.
+    const recordQueuedDelivery = async (sentMsg) => {
+      if (!sentMsg?.key?.id) return;
+      try {
+        // Register for echo suppression immediately, before any DB await.
+        recordBotSentMessage(sentMsg.key.id, sentMsg.message);
+
+        let rawMessageStr = null;
+        if (sentMsg.message) {
+          rawMessageStr = JSON.stringify(sentMsg.message, BufferJSON.replacer);
+        }
+
+        await saveMessageHistory({
+          waMessageId: sentMsg.key.id,
+          tgMessageId: msg.message_id,
+          waChatId: mapping.wa_id,
+          tgTopicId: topicId,
+          senderWaId: 'me',
+          contentText: msg.text || msg.caption || '',
+          mediaType: inferOutgoingMediaType(),
+          rawMessage: rawMessageStr
+        });
+        await ctx.telegram.setMessageReaction(ctx.chat.id, msg.message_id, [{ type: 'emoji', emoji: '👌' }]).catch(() => {});
+        console.log(`📤 Queued message delivered to WhatsApp (${targetJid}) for topic ${topicId}`);
+      } catch (err) {
+        console.warn('Could not record queued delivery:', err.message);
       }
     };
 
-    // Helper to send to targetJid with fallback to mapping.wa_id
-    const executeWaSend = async (buildPayload) => {
-      const candidates = [targetJid];
-      if (fallbackJid && fallbackJid !== targetJid) {
-        candidates.push(fallbackJid);
-      }
-
-      let lastErr = null;
-      for (const destJid of candidates) {
-        try {
-          const payload = buildPayload();
-          return await sendWithWaRetry(() => sock.sendMessage(destJid, payload, { quoted }));
-        } catch (err) {
-          lastErr = err;
-          // If quoted failed, try without quoted
-          if (quoted) {
-            try {
-              const payload = buildPayload();
-              return await sendWithWaRetry(() => sock.sendMessage(destJid, payload));
-            } catch (err2) {
-              lastErr = err2;
-            }
-          }
-          console.warn(`Failed sending to ${destJid}:`, err.message);
+    const notifyQueuedFailure = (err) => {
+      ctx.telegram.sendMessage(
+        ctx.chat.id,
+        `❌ <b>Queued message not delivered:</b> ${escapeHtml(err?.message || 'Unknown WhatsApp error')}`,
+        {
+          message_thread_id: topicId,
+          reply_to_message_id: msg.message_id,
+          parse_mode: 'HTML'
         }
-      }
-      throw lastErr;
+      ).catch(() => {});
+    };
+
+    // Send to the mapped JID, with phone/LID fallback, and queue while offline.
+    // waitForQueue:false keeps Telegram updates flowing during a long reconnect.
+    const executeWaSend = async (buildPayload) => {
+      const candidates = [targetJid, fallbackJid].filter(Boolean);
+      return sendWaMessage(candidates, buildPayload, { quoted }, {
+        timeoutMs: Math.max(30000, Number(process.env.WA_SEND_QUEUE_TIMEOUT_MS) || 120000),
+        onQueued: notifyQueued,
+        onDelivered: recordQueuedDelivery,
+        onFailed: notifyQueuedFailure,
+        waitForQueue: false
+      });
     };
 
     try {
@@ -993,7 +1061,10 @@ export function initTelegramBot({ botToken, groupId, generalTopicId = 1, getWaSo
       }
 
       // Record in message history and cache for retry re-encryption & echo suppression
-      if (sentMsg) {
+      if (sentMsg?.__queued) {
+        // Delivery is handled asynchronously by the outbound queue.
+        await ctx.telegram.setMessageReaction(ctx.chat.id, msg.message_id, [{ type: 'emoji', emoji: '⏳' }]).catch(() => {});
+      } else if (sentMsg) {
         recordBotSentMessage(sentMsg.key.id, sentMsg.message);
         let rawMessageStr = null;
         try {
