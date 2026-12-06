@@ -2665,95 +2665,150 @@ export async function initWhatsApp({
     }
   });
 
-  // Cooldown map to avoid spamming the same caller with auto-replies
-  const callReplyCooldown = new Map();
+  // ================= 5. WHATSAPP CALL ALERTS, AUTO-DECLINE & AUTO-REPLY ================= //
+  // Baileys can detect calls and reject them, but it cannot carry live audio/video.
+  // So the goal here is reliable, de-duplicated alerts + a configurable auto-reply.
 
-  // ================= 5. WHATSAPP CALL NOTIFICATIONS & AUTO-DECLINE ================= //
+  const callReplyCooldown = new Map();   // callerJid -> last auto-reply timestamp
+  const notifiedCalls = new Map();       // callId -> { at, status }
+  const CALL_NOTICE_TTL_MS = 10 * 60 * 1000;
+
+  const envFlag = (value, fallback) => {
+    if (value === undefined || value === null || value === '') return fallback;
+    return !/^(0|false|no|off|disabled)$/i.test(String(value).trim());
+  };
+
+  const autoDeclineCalls = envFlag(process.env.WA_AUTO_DECLINE_CALLS, true);
+  const rawCallReply = process.env.WA_CALL_AUTO_REPLY;
+  const callAutoReplyText = rawCallReply === undefined
+    ? "Hello! I'm currently unable to take calls. Please send a text or voice note here and I'll reply shortly."
+    : String(rawCallReply).trim();
+  const callAutoReplyEnabled = callAutoReplyText.length > 0 &&
+    !/^(off|none|disabled|false|no|0)$/i.test(callAutoReplyText);
+  const callReplyCooldownMs = Math.max(0, Number(process.env.WA_CALL_REPLY_COOLDOWN_MS) || 5 * 60 * 1000);
+
+  const resolveCallerPhone = async (callerJid) => {
+    if (!callerJid) return null;
+    if (callerJid.endsWith('@s.whatsapp.net')) {
+      return callerJid.split('@')[0].split(':')[0] || null;
+    }
+    if (callerJid.endsWith('@lid')) {
+      try {
+        const contact = await getContact(callerJid);
+        if (contact?.phone_number) {
+          const digits = String(contact.phone_number).replace(/[^0-9]/g, '');
+          if (digits) return digits;
+        }
+      } catch (_) {}
+    }
+    return null;
+  };
+
+  // Lets the user continue the conversation from the alert. A personal number
+  // cannot be dialled by the bot, but wa.me opens WhatsApp where they can call.
+  const buildCallButtons = (phone) => {
+    if (!phone) return undefined;
+    const rows = [[{ text: '📞 Open in WhatsApp', url: `https://wa.me/${phone}` }]];
+    if (callAutoReplyEnabled) {
+      rows.push([{
+        text: '💬 Reply on WhatsApp',
+        url: `https://wa.me/${phone}?text=${encodeURIComponent('Sorry I missed your call — ')}`
+      }]);
+    }
+    return { inline_keyboard: rows };
+  };
+
   sock.ev.on('call', async (calls) => {
     for (const call of calls) {
-      const callerJid = call.from;
-      if (!callerJid) continue;
+      if (!call?.id || !call?.from) continue;
 
+      const callerJid = call.from;
       const isVideo = !!call.isVideo;
       const callTypeStr = isVideo ? 'Video Call' : 'Voice Call';
+      const status = call.status;
 
-      // Find or create topic for caller
-      let mapping = await getMappingByWaId(callerJid);
-      let topicId = mapping?.tg_topic_id;
-
-      if (!topicId) {
-        const resolvedTitle = await resolveChatTitle(sock, callerJid);
-        const safeTitle = sanitizeTopicName(resolvedTitle);
-        try {
-          const topic = await bot.telegram.createForumTopic(groupId, safeTitle);
-          topicId = topic.message_thread_id;
-          mapping = await saveMapping({
-            waId: callerJid,
-            topicId,
-            chatName: safeTitle,
-            isGroup: !!call.isGroup
-          });
-        } catch (_) {}
+      // Drop stale de-duplication entries.
+      const nowMs = Date.now();
+      for (const [id, meta] of notifiedCalls) {
+        if (nowMs - meta.at > CALL_NOTICE_TTL_MS) notifiedCalls.delete(id);
       }
+      const alreadyNotified = notifiedCalls.get(call.id);
 
-      if (!topicId) topicId = generalTopicId;
+      const isOffer = status === 'offer' || status === 'ringing';
+      const isMissed = status === 'timeout' || status === 'terminate' || status === 'reject';
+      if (!isOffer && !isMissed) continue; // 'accept' is handled on the user's phone
+
+      // Use the existing topic if there is one; do not create topics for random
+      // callers just because they rang once.
+      const mapping = await getMappingByWaId(callerJid);
+      const topicId = mapping?.tg_topic_id || generalTopicId;
 
       const callerTitle = mapping?.chat_name || (await resolveChatTitle(sock, callerJid));
+      const phone = await resolveCallerPhone(callerJid);
       const nowStr = new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
 
-      // Handle call statuses: offer (incoming ringing -> auto-decline & auto-reply), timeout (missed)
-      if (call.status === 'offer') {
-        console.log(`📞 Incoming ${callTypeStr} from ${callerJid} (Auto-Declined)`);
+      if (isOffer) {
+        // With auto-decline off, let the user's own devices ring and only report
+        // the call if it ends unanswered (handled by the isMissed branch).
+        if (!autoDeclineCalls) continue;
 
-        // 1. Auto-reject call on WhatsApp
+        // A call produces several status updates; announce the ring only once.
+        if (alreadyNotified) continue;
+        notifiedCalls.set(call.id, { at: nowMs, status });
+
+        let declined = false;
         try {
           await sock.rejectCall(call.id, call.from);
+          declined = true;
+          console.log(`📞 Incoming ${callTypeStr} from ${callerJid} (auto-declined)`);
         } catch (rejErr) {
           console.warn('Could not auto-reject call:', rejErr.message);
         }
 
-        // 2. Send automated polite WhatsApp reply (throttled to once every 5 minutes per contact)
-        const lastAutoReply = callReplyCooldown.get(callerJid) || 0;
+        // Throttled auto-reply so a persistent caller is not spammed.
         let sentAutoReply = false;
-        if (Date.now() - lastAutoReply > 5 * 60 * 1000) {
-          callReplyCooldown.set(callerJid, Date.now());
-
-          let targetWaJid = callerJid;
-          if (targetWaJid.endsWith('@lid')) {
-            const contact = await getContact(targetWaJid);
-            if (contact?.phone_number) {
-              targetWaJid = `${contact.phone_number}@s.whatsapp.net`;
+        if (declined && callAutoReplyEnabled) {
+          const lastAutoReply = callReplyCooldown.get(callerJid) || 0;
+          if (nowMs - lastAutoReply > callReplyCooldownMs) {
+            callReplyCooldown.set(callerJid, nowMs);
+            let targetWaJid = callerJid;
+            if (targetWaJid.endsWith('@lid') && phone) {
+              targetWaJid = `${phone}@s.whatsapp.net`;
             }
-          }
-
-          try {
-            await sock.sendMessage(targetWaJid, {
-              text: 'Hello! I am currently unable to take voice or video calls. Please leave a voice note or send a text message here, and I will reply shortly.'
-            });
-            sentAutoReply = true;
-            console.log(`✉️ Sent automated WhatsApp decline notice to ${targetWaJid}`);
-          } catch (replyErr) {
-            console.warn('Failed to send call auto-reply on WhatsApp:', replyErr.message);
+            try {
+              await sock.sendMessage(targetWaJid, { text: callAutoReplyText });
+              sentAutoReply = true;
+              console.log(`✉️ Sent call auto-reply to ${targetWaJid}`);
+            } catch (replyErr) {
+              console.warn('Failed to send call auto-reply on WhatsApp:', replyErr.message);
+            }
           }
         }
 
-        // 3. Post notification in Telegram Topic
+        const statusLine = declined
+          ? '⛔ <b>Auto-declined</b> — this bridge cannot carry live calls.'
+          : '🔔 <b>Ringing on your linked WhatsApp devices.</b>';
         const replyNote = sentAutoReply
-          ? `\n💬 <i>Auto-replied on WhatsApp asking them to send a voice note or text message.</i>`
+          ? `\n💬 <i>Auto-replied: “${escapeHtml(callAutoReplyText)}”</i>`
           : '';
 
         await bot.telegram.sendMessage(
           groupId,
-          `🔔 <b>Incoming WhatsApp ${callTypeStr} (Auto-Declined)</b>\n` +
+          `📞 <b>Incoming WhatsApp ${callTypeStr}</b>\n` +
           `👤 <b>From:</b> ${escapeHtml(callerTitle)}\n` +
           `🕒 <i>${nowStr}</i>\n\n` +
-          `ℹ️ <i>Telegram cannot bridge live VoIP calls. Call was auto-declined.</i>${replyNote}`,
+          `${statusLine}${replyNote}`,
           {
             message_thread_id: topicId,
-            parse_mode: 'HTML'
+            parse_mode: 'HTML',
+            reply_markup: buildCallButtons(phone)
           }
         ).catch(() => {});
-      } else if (call.status === 'timeout') {
+      } else if (isMissed) {
+        // If we already announced the ring, the ended-call event is just noise.
+        if (alreadyNotified) continue;
+        notifiedCalls.set(call.id, { at: nowMs, status });
+
         console.log(`📵 Missed ${callTypeStr} from ${callerJid}`);
         await bot.telegram.sendMessage(
           groupId,
@@ -2762,7 +2817,8 @@ export async function initWhatsApp({
           `🕒 <i>${nowStr}</i>`,
           {
             message_thread_id: topicId,
-            parse_mode: 'HTML'
+            parse_mode: 'HTML',
+            reply_markup: buildCallButtons(phone)
           }
         ).catch(() => {});
       }

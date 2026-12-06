@@ -180,6 +180,35 @@ Queue settings (optional):
 WA_SEND_QUEUE_TIMEOUT_MS=120000
 ```
 
+### Calls (voice/video)
+Baileys can detect WhatsApp calls and reject them, but it **cannot carry live audio or
+video**, and Telegram bots cannot place or receive calls. So the bridge treats calls as
+alerts:
+
+- Incoming calls are announced in the matching topic (or **General**) with caller, type
+  and time.
+- By default the call is auto-declined and the caller receives a polite auto-reply,
+  throttled per contact.
+- Every alert includes buttons to open the chat in WhatsApp so you can call back from
+  your phone.
+- If auto-decline is off, missed calls are reported after they end. Duplicate lifecycle
+  events are suppressed so you get one message per call.
+
+```env
+# Auto-decline incoming calls (default true). Set false to let your own devices ring.
+WA_AUTO_DECLINE_CALLS=true
+
+# Auto-reply sent after a declined call. Set to "off" to disable.
+WA_CALL_AUTO_REPLY="Hello! I'm currently unable to take calls. Please send a text or voice note here and I'll reply shortly."
+
+# Minimum time (ms) between auto-replies to the same caller (default 300000)
+WA_CALL_REPLY_COOLDOWN_MS=300000
+```
+
+> Live WhatsApp ↔ Telegram call bridging is not possible with Baileys or the Telegram
+> Bot API. Official WhatsApp voice calling requires the WhatsApp Business Calling API on
+> a Cloud API business number; it is not available for personal numbers.
+
 ### Safe re-link (`/relink`)
 `/relink` (or `/reset`) now resets **only the WhatsApp login session**. It never deletes
 Telegram topics, chat mappings, contacts or message history. After scanning the new QR code,
