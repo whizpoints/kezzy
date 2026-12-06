@@ -29,7 +29,8 @@ export function createHealthServer(getStatus, getQrData) {
       needsRelink: !!status.needsRelink,
       replaced: !!status.replaced,
       lastDisconnectCode: status.lastDisconnectCode ?? null,
-      pendingSends: status.pendingSends || 0
+      pendingSends: status.pendingSends || 0,
+      waVersion: status.waVersion || null
     });
   });
 
@@ -55,6 +56,8 @@ export function createHealthServer(getStatus, getQrData) {
     const needsRelink = !!status.needsRelink;
     const replaced = !!status.replaced;
     const pendingSends = status.pendingSends || 0;
+    const lastDisconnectCode = status.lastDisconnectCode ?? null;
+    const waVersion = status.waVersion || null;
     const waitingText = replaced
       ? 'Another copy of the bridge is already connected to this WhatsApp session. Stop the duplicate instance.'
       : needsRelink
@@ -241,6 +244,7 @@ export function createHealthServer(getStatus, getQrData) {
             ${replaced ? '' : '<div class="spinner"></div>'}
             <p style="font-size: 0.9rem; color: var(--text-muted);">${waitingText}</p>
             ${pendingSends > 0 ? `<p style="font-size: 0.85rem; color: #eab308; margin-top: 0.5rem;">${pendingSends} message(s) queued for delivery.</p>` : ''}
+            ${(waVersion || lastDisconnectCode) ? `<p style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.75rem;">client ${waVersion || 'unknown'}${lastDisconnectCode ? ` &middot; last error ${lastDisconnectCode}` : ''}</p>` : ''}
           </div>
         `
       }

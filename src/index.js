@@ -53,7 +53,8 @@ async function main() {
         needsRelink: status.needsRelink,
         replaced: status.replaced,
         lastDisconnectCode: status.lastDisconnectCode,
-        pendingSends: status.pendingSends
+        pendingSends: status.pendingSends,
+        waVersion: status.waVersion
       };
     },
     getLatestQr

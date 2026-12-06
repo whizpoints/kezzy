@@ -212,3 +212,14 @@ live revision WhatsApp actually accepts) instead of Baileys' published constant,
 self-heals automatically. If you still see `405`, wait for the deploy to finish, then
 restart the service once. Do **not** run `/relink` for a `405` — the session is fine and
 does not need to be revoked.
+
+Some hosting providers block the live version lookup. The bridge then uses a recent
+built-in revision instead of Baileys' stale constant. You can also pin it explicitly in
+the environment:
+
+```env
+WA_WEB_VERSION=2.3000.1057611741
+```
+
+The `/qr` page and `/api/status` now show the client version actually used and the last
+disconnect code, which makes this class of problem obvious.

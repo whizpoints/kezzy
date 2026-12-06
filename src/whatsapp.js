@@ -1,6 +1,5 @@
 import makeWASocket, {
   DisconnectReason,
-  fetchLatestBaileysVersion,
   fetchLatestWaWebVersion,
   Browsers,
   makeCacheableSignalKeyStore,
@@ -47,6 +46,11 @@ let reconnectAttempts = 0;
 // outdated (and rejected) version on the next reconnect.
 let lastGoodWaVersion = null;
 
+// Built-in revision known to be accepted. Used only when the live lookup and the
+// cache are both unavailable. Deliberately NOT Baileys' bundled constant, which
+// WhatsApp rejects with 405 (client_too_old).
+const BUILTIN_WA_VERSION = [2, 3000, 1057611741];
+
 function withTimeout(promise, ms, label) {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error(`${label} timed out`)), ms);
@@ -58,6 +62,13 @@ function withTimeout(promise, ms, label) {
   });
 }
 
+function parseWaVersion(value) {
+  if (!value) return null;
+  const parts = String(value).trim().split(/[.,\s]+/).filter(Boolean).map(Number);
+  if (parts.length !== 3 || parts.some(n => !Number.isFinite(n) || n < 0)) return null;
+  return parts;
+}
+
 /**
  * Resolve the WhatsApp Web protocol version.
  *
@@ -67,44 +78,42 @@ function withTimeout(promise, ms, label) {
  * statusCode 405 ("Connection Failure") before any QR code is emitted.
  *
  * fetchLatestWaWebVersion() scrapes the live revision from web.whatsapp.com,
- * which is the value WhatsApp actually accepts.
+ * which is the value WhatsApp actually accepts. Some PaaS egress networks return
+ * an unusable response for that lookup, so we also support an explicit override
+ * and never fall back to the stale Baileys constant.
  */
 async function resolveWaVersion() {
-  // 1. Live WhatsApp Web revision (preferred).
+  // 0. Explicit override, e.g. WA_WEB_VERSION=2.3000.1057611741.
+  const override = parseWaVersion(process.env.WA_WEB_VERSION);
+  if (override) {
+    lastGoodWaVersion = override;
+    console.log(`📡 WhatsApp Web version: ${override.join('.')} (WA_WEB_VERSION override)`);
+    return override;
+  }
+
+  // 1. Live revision from web.whatsapp.com (the value WhatsApp accepts).
   try {
-    const res = await withTimeout(fetchLatestWaWebVersion(), 10000, 'WA web version lookup');
+    const res = await withTimeout(fetchLatestWaWebVersion(), 15000, 'WA web version lookup');
     if (res?.version && res.isLatest !== false) {
       lastGoodWaVersion = res.version;
       console.log(`📡 WhatsApp Web version: ${res.version.join('.')} (live)`);
       return res.version;
     }
+    console.warn('⚠️ Live WhatsApp version lookup returned no usable revision:', res?.error?.message || 'unknown error');
   } catch (err) {
     console.warn('⚠️ Live WhatsApp version lookup failed:', err.message);
   }
 
-  // 2. Reuse the last version WhatsApp accepted in this process.
+  // 2. Reuse the version accepted earlier in this process.
   if (lastGoodWaVersion) {
     console.log(`📡 WhatsApp Web version: ${lastGoodWaVersion.join('.')} (cached)`);
     return lastGoodWaVersion;
   }
 
-  // 3. Baileys' published constant (may be stale, better than nothing).
-  try {
-    const res = await withTimeout(fetchLatestBaileysVersion(), 8000, 'Baileys version lookup');
-    if (res?.version) {
-      console.log(`📡 WhatsApp Web version: ${res.version.join('.')} (Baileys constant)`);
-      return res.version;
-    }
-  } catch (err) {
-    console.warn('⚠️ Baileys version lookup failed:', err.message);
-  }
-
-  // 4. Last resort: a recent revision known to be accepted by WhatsApp.
-  // Baileys' bundled constant (2.3000.1043857760) is rejected with 405, so we
-  // deliberately avoid it here. Bump this if WhatsApp raises the cutoff again.
-  const fallback = [2, 3000, 1057611741];
-  console.warn(`⚠️ Could not resolve a WhatsApp Web version; using built-in fallback ${fallback.join('.')}`);
-  return fallback;
+  // 3. Built-in known-good revision. Never fall back to Baileys' stale constant.
+  console.warn(`⚠️ Using built-in WhatsApp Web version ${BUILTIN_WA_VERSION.join('.')}`);
+  lastGoodWaVersion = BUILTIN_WA_VERSION;
+  return BUILTIN_WA_VERSION;
 }
 
 let connectionStatus = {
@@ -114,7 +123,8 @@ let connectionStatus = {
   needsRelink: false,
   replaced: false,
   lastDisconnectCode: null,
-  connectedAt: null
+  connectedAt: null,
+  waVersion: null
 };
 
 export function getLatestQr() {
@@ -1247,6 +1257,7 @@ export async function initWhatsApp({
     activeAuthCleanup = authData;
 
     const version = await resolveWaVersion();
+    connectionStatus.waVersion = version ? version.join('.') : null;
 
     const sock = makeWASocket({
       ...(version ? { version } : {}),
