@@ -1252,6 +1252,12 @@ export async function initWhatsApp({
       activeAuthCleanup = null;
     }
 
+    // A fresh socket is being created. Until it reports `open`, the previous
+    // "connected" flag is stale — otherwise a QR emitted during this handshake
+    // could be suppressed (or an old session could look connected).
+    connectionStatus.connected = false;
+    connectionStatus.connectedAt = null;
+
     const authData = await useTursoAuthState(client, sessionId);
     const { state, saveCreds } = authData;
     activeAuthCleanup = authData;
@@ -1349,10 +1355,22 @@ export async function initWhatsApp({
       // If this socket was intentionally closed, ignore events from it
       if (sock._isClosing) return;
 
+      // Ignore events from a socket that a newer initialization has replaced.
+      // This is what caused a stale socket to keep posting QR codes while the
+      // live socket reported "Connected".
+      if (sockInstance && sockInstance !== sock) return;
+
       const { connection, lastDisconnect, qr } = update;
 
       // Handle QR code generation for linking
       if (qr) {
+        // A healthy session is already connected: a QR from any socket is stale
+        // or comes from a duplicate connection. Never ask the user to scan it.
+        if (connectionStatus.connected && !connectionStatus.needsRelink) {
+          console.log('ℹ️ Ignoring stale QR event: WhatsApp session is already connected.');
+          return;
+        }
+
         console.log('⚡ New WhatsApp QR Code generated');
         connectionStatus.needsRelink = true;
         latestQrString = qr;

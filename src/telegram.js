@@ -97,8 +97,11 @@ export async function retryTelegramCall(fn, maxRetries = 3, initialDelay = 1000)
 
 function getReplyExtra(ctx, extra = {}) {
   const result = { ...extra };
-  if (ctx.message?.message_thread_id && ctx.message.message_thread_id > 1) {
-    result.message_thread_id = ctx.message.message_thread_id;
+  // Commands arrive as ctx.message; inline-button taps arrive as
+  // ctx.callbackQuery. Keep the response in the same forum topic for both.
+  const threadId = ctx.message?.message_thread_id || ctx.callbackQuery?.message?.message_thread_id;
+  if (threadId && threadId > 1) {
+    result.message_thread_id = threadId;
   }
   return result;
 }
@@ -152,8 +155,10 @@ export function initTelegramBot({ botToken, groupId, generalTopicId = 1, getWaSo
     await ctx.reply(
       '🌟 <b>WhatsApp-Telegram Bridge Active</b>\n\n' +
       '• Each WhatsApp contact and group has its own <b>Topic</b>.\n' +
-      '• Send messages directly in any topic to reply on WhatsApp.\n\n' +
+      '• Send messages directly in any topic to reply on WhatsApp.\n' +
+      '• Use the menu below for common actions, or type <code>/menu</code> anytime.\n\n' +
       '<b>Commands:</b>\n' +
+      '• <code>/menu</code> - Show the interactive menu\n' +
       '• <code>/addcontact &lt;Name&gt; [Phone]</code> - Add/save contact & rename topic\n' +
       '• <code>/sync_groups</code> - Sync & import all WhatsApp groups into topics\n' +
       '• <code>/sync</code> - Sync contact names and audit all topic titles\n' +
@@ -164,7 +169,8 @@ export function initTelegramBot({ botToken, groupId, generalTopicId = 1, getWaSo
       '• <code>/relink</code> - Re-link WhatsApp safely (keeps all topics & chats)\n' +
       '• <code>/help</code> - Show this guide',
       getReplyExtra(ctx, {
-        parse_mode: 'HTML'
+        parse_mode: 'HTML',
+        reply_markup: buildMenuKeyboard()
       })
     );
   });
@@ -392,7 +398,7 @@ export function initTelegramBot({ botToken, groupId, generalTopicId = 1, getWaSo
     }
   });
 
-  bot.command('status', async (ctx) => {
+  const buildStatusText = () => {
     const status = getWaStatus();
     const isConnected = isWaSocketOpen();
     const stateLabel = isConnected
@@ -403,19 +409,167 @@ export function initTelegramBot({ botToken, groupId, generalTopicId = 1, getWaSo
           ? '🟠 Replaced by another instance'
           : '🔴 Reconnecting';
 
-    await ctx.reply(
+    return (
       `📊 <b>System Status</b>\n\n` +
       `• <b>WhatsApp Connection:</b> ${stateLabel}\n` +
       `• <b>Account:</b> ${status.userJid || 'Not logged in'}\n` +
       `• <b>Queued outgoing messages:</b> ${status.pendingSends || 0}\n` +
       `• <b>Last disconnect code:</b> ${status.lastDisconnectCode ?? '—'}\n` +
       `• <b>Uptime:</b> ${Math.floor(process.uptime())} seconds\n` +
-      `• <b>Supergroup ID:</b> <code>${currentGroupId}</code>`,
-      getReplyExtra(ctx, {
-        parse_mode: 'HTML'
-      })
+      `• <b>Supergroup ID:</b> <code>${currentGroupId}</code>`
+    );
+  };
+
+  bot.command('status', async (ctx) => {
+    await ctx.reply(buildStatusText(), getReplyExtra(ctx, { parse_mode: 'HTML' }));
+  });
+
+  // ================= GENERAL TOPIC MENU ================= //
+
+  const buildMenuKeyboard = () => ({
+    inline_keyboard: [
+      [
+        { text: '📊 Status', callback_data: 'menu:status' },
+        { text: '🔄 Sync All', callback_data: 'menu:sync' }
+      ],
+      [
+        { text: '👥 Sync Groups', callback_data: 'menu:groups' },
+        { text: '📖 Help', callback_data: 'menu:help' }
+      ],
+      [
+        { text: '🆕 New Chat', callback_data: 'menu:newchat' },
+        { text: '🔍 Search', callback_data: 'menu:search' }
+      ]
+    ]
+  });
+
+  const MENU_TEXT =
+    '🗂 <b>Bridge Menu</b>\n' +
+    'Pick an action below. You can also type commands such as <code>/status</code>, ' +
+    '<code>/sync</code>, <code>/sync_groups</code>, <code>/search</code> or <code>/chat</code>.';
+
+  const sendMainMenu = async (ctx, edit = false) => {
+    const extra = { parse_mode: 'HTML', reply_markup: buildMenuKeyboard() };
+    if (edit && ctx.callbackQuery?.message) {
+      return ctx.editMessageText(MENU_TEXT, extra).catch(() =>
+        ctx.telegram.sendMessage(ctx.chat.id, MENU_TEXT, {
+          ...getReplyExtra(ctx, extra),
+          message_thread_id: ctx.callbackQuery.message.message_thread_id
+        })
+      );
+    }
+    return ctx.reply(MENU_TEXT, getReplyExtra(ctx, extra));
+  };
+
+  bot.command(['menu', 'commands'], async (ctx) => {
+    await sendMainMenu(ctx);
+  });
+
+  bot.action('menu:menu', async (ctx) => {
+    await ctx.answerCbQuery().catch(() => {});
+    await sendMainMenu(ctx, true);
+  });
+
+  bot.action('menu:status', async (ctx) => {
+    await ctx.answerCbQuery().catch(() => {});
+    await ctx.reply(buildStatusText(), getReplyExtra(ctx, {
+      parse_mode: 'HTML',
+      reply_markup: buildMenuKeyboard()
+    }));
+  });
+
+  bot.action('menu:help', async (ctx) => {
+    await ctx.answerCbQuery().catch(() => {});
+    await ctx.reply(
+      '📖 <b>How to Use:</b>\n\n' +
+      '1. <b>Add/Sync Contact:</b> Inside any topic, type <code>/addcontact Alex 254712345678</code> or <code>/addcontact Alex</code>. It saves the contact to your database and updates the topic title.\n' +
+      '2. <b>Sync All Groups:</b> Tap <b>Sync Groups</b> (or type <code>/sync_groups</code>) to import all WhatsApp groups into topics.\n' +
+      '3. <b>Safe Re-link:</b> Type <code>/relink</code> to get a fresh QR code. Only the WhatsApp login session is reset — every Telegram topic, chat and message is preserved.\n' +
+      '4. <b>Rename Topic:</b> Inside any topic, type <code>/rename New Name (+Phone)</code>.\n' +
+      '5. <b>Start a chat:</b> Tap <b>New Chat</b> (or type <code>/chat 254712345678 Alex</code>) in the General topic.\n' +
+      '6. <b>Replying:</b> Swipe to reply (or use the 💬 Reply button) and WhatsApp receives it as a quoted reply.',
+      getReplyExtra(ctx, { parse_mode: 'HTML', reply_markup: buildMenuKeyboard() })
     );
   });
+
+  bot.action('menu:sync', async (ctx) => {
+    await ctx.answerCbQuery().catch(() => {});
+    const sock = getWaSocket();
+    if (!sock || !isWaSocketOpen()) {
+      return ctx.reply('🔴 WhatsApp is reconnecting. Please wait a few seconds and try again.', getReplyExtra(ctx));
+    }
+    const notice = await ctx.reply('⏳ <b>Syncing contacts, groups, and updating forum topics...</b>', getReplyExtra(ctx, { parse_mode: 'HTML' }));
+    try {
+      const { contactsCount, renamedCount } = await syncContactsAndTopics(sock, bot, currentGroupId);
+      const groupsResult = await syncAllGroups(sock, bot, currentGroupId);
+      await ctx.telegram.editMessageText(
+        notice.chat.id,
+        notice.message_id,
+        undefined,
+        `✅ <b>Sync Complete!</b>\n\n` +
+        `• Audited Topics: <b>${contactsCount}</b>\n` +
+        `• Renamed Topics: <b>${renamedCount}</b>\n` +
+        `• Synced Groups: <b>${groupsResult.total}</b> (${groupsResult.created} new topics created)`,
+        { parse_mode: 'HTML', reply_markup: buildMenuKeyboard() }
+      ).catch(() => {});
+    } catch (err) {
+      await ctx.reply(`❌ Sync error: ${err.message}`, getReplyExtra(ctx));
+    }
+  });
+
+  bot.action('menu:groups', async (ctx) => {
+    await ctx.answerCbQuery().catch(() => {});
+    const sock = getWaSocket();
+    if (!sock || !isWaSocketOpen()) {
+      return ctx.reply('🔴 WhatsApp is reconnecting. Please wait a few seconds and try again.', getReplyExtra(ctx));
+    }
+    const notice = await ctx.reply('⏳ <b>Syncing all WhatsApp groups...</b>', getReplyExtra(ctx, { parse_mode: 'HTML' }));
+    try {
+      const { total, created, updated } = await syncAllGroups(sock, bot, currentGroupId);
+      await ctx.telegram.editMessageText(
+        notice.chat.id,
+        notice.message_id,
+        undefined,
+        `✅ <b>Groups Sync Complete!</b>\n\n` +
+        `• Total WhatsApp Groups: <b>${total}</b>\n` +
+        `• New Topics Created: <b>${created}</b>\n` +
+        `• Existing Topics Updated: <b>${updated}</b>`,
+        { parse_mode: 'HTML', reply_markup: buildMenuKeyboard() }
+      ).catch(() => {});
+    } catch (err) {
+      await ctx.reply(`❌ Group sync error: ${err.message}`, getReplyExtra(ctx));
+    }
+  });
+
+  bot.action('menu:newchat', async (ctx) => {
+    await ctx.answerCbQuery().catch(() => {});
+    await ctx.reply(
+      '🆕 <b>Start a new chat</b>\n\nSend a phone number with country code in the General topic, or use:\n<code>/chat 254712345678 Alex</code>',
+      getReplyExtra(ctx, { parse_mode: 'HTML', reply_markup: buildMenuKeyboard() })
+    );
+  });
+
+  bot.action('menu:search', async (ctx) => {
+    await ctx.answerCbQuery().catch(() => {});
+    await ctx.reply(
+      '🔍 <b>Search contacts</b>\n\nUse:\n<code>/search John</code>',
+      getReplyExtra(ctx, { parse_mode: 'HTML', reply_markup: buildMenuKeyboard() })
+    );
+  });
+
+  // Register the "/" command menu inside Telegram so commands are discoverable.
+  bot.telegram.setMyCommands([
+    { command: 'menu', description: 'Show the bridge menu' },
+    { command: 'status', description: 'WhatsApp connection status' },
+    { command: 'sync', description: 'Sync contacts and topic names' },
+    { command: 'sync_groups', description: 'Import all WhatsApp groups' },
+    { command: 'addcontact', description: 'Add or save a contact' },
+    { command: 'chat', description: 'Start a new WhatsApp chat' },
+    { command: 'search', description: 'Search synced contacts' },
+    { command: 'rename', description: 'Rename the current topic' },
+    { command: 'relink', description: 'Safely re-link WhatsApp' },
+    { command: 'help', description: 'How to use the bridge' }
+  ]).catch(err => console.warn('Could not register bot commands:', err.message));
 
   bot.command(['relink', 'reset', 'clean'], async (ctx) => {
     // Ignore backlog messages sent while bot was offline
@@ -838,20 +992,64 @@ export function initTelegramBot({ botToken, groupId, generalTopicId = 1, getWaSo
       }
     }
 
-    // 3. Handle Quoted Reply
+    // 3. Handle Quoted Reply (Telegram swipe-to-reply and the Reply button)
+    // WhatsApp needs the original message key. For group quotes it also needs
+    // the original sender as `participant`; without it WhatsApp attributes the
+    // quote to the group and silently drops the quote.
     let quoted = undefined;
     if (msg.reply_to_message) {
       try {
         const historyItem = await getMessageHistoryByTgId(msg.reply_to_message.message_id);
         if (historyItem && historyItem.wa_message_id) {
-          quoted = {
-            key: {
-              remoteJid: historyItem.wa_chat_id || targetJid,
-              id: historyItem.wa_message_id,
-              fromMe: historyItem.sender_wa_id === 'me'
-            },
-            message: { conversation: historyItem.content_text || '' }
-          };
+          // The "💬 Reply" button stores a force-reply prompt that points at
+          // the original WhatsApp message. Resolve that row so the quote shows
+          // the real content instead of the prompt text.
+          let sourceItem = historyItem;
+          if (historyItem.media_type === 'reply_prompt') {
+            const original = await getMessageHistoryByWaId(historyItem.wa_message_id);
+            if (original) sourceItem = original;
+          }
+
+          if (sourceItem.media_type !== 'profile_card') {
+            const chatJid = sourceItem.wa_chat_id || targetJid;
+            const fromMe = sourceItem.sender_wa_id === 'me';
+            const isGroupQuote = String(chatJid).endsWith('@g.us') && !fromMe && !!sourceItem.sender_wa_id;
+
+            const quotedKey = {
+              remoteJid: chatJid,
+              id: sourceItem.wa_message_id,
+              fromMe
+            };
+            if (isGroupQuote) {
+              // `sender_wa_id` is the WhatsApp JID (phone or @lid) of the author.
+              quotedKey.participant = sourceItem.sender_wa_id;
+            }
+
+            // Reuse the original protobuf when available so text, media and
+            // stickers all quote with the correct preview. Fall back to text.
+            let quotedMessage = null;
+            if (sourceItem.raw_message) {
+              try {
+                const parsed = JSON.parse(sourceItem.raw_message, BufferJSON.reviver);
+                if (parsed && typeof parsed === 'object') {
+                  // These metadata keys confuse Baileys' content-type detection
+                  // when it builds the quote; the real content key comes first.
+                  delete parsed.messageContextInfo;
+                  delete parsed.senderKeyDistributionMessage;
+                  if (Object.keys(parsed).length > 0) quotedMessage = parsed;
+                }
+              } catch (_) {}
+            }
+            if (!quotedMessage) {
+              quotedMessage = { conversation: sourceItem.content_text || '' };
+            }
+
+            quoted = {
+              key: quotedKey,
+              message: quotedMessage,
+              participant: quotedKey.participant
+            };
+          }
         }
       } catch (_) {}
     }

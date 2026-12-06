@@ -154,6 +154,7 @@ npm start
    - All documents (PDFs, Word docs), photos, videos, voice notes, and text arrive in real-time.
 3. **Replying:**
    - Simply type text, attach files with the paperclip 📎, or send voice notes inside any topic. It routes instantly to WhatsApp.
+   - **Swipe to reply** (or tap the **💬 Reply** button under an incoming message) and WhatsApp receives it as a **quoted reply** referencing the original message.
 4. **Starting a New Chat from Telegram:**
    - In the **General** topic, type:
      ```text
@@ -221,6 +222,7 @@ logs the session out or reports a bad session.
 ### Useful commands
 | Command | Description |
 | --- | --- |
+| `/menu` | Show the interactive bridge menu (also available from `/start`) |
 | `/status` | Connection state, account, queued message count and last disconnect code |
 | `/sync` | Re-read WhatsApp contacts/groups and refresh topic names |
 | `/sync_groups` | Import all participating WhatsApp groups |
