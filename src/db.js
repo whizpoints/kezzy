@@ -65,6 +65,49 @@ function formatMapping(row) {
   };
 }
 
+// ================= Bridge Key/Value State ================= //
+// Small persistent store for runtime bookkeeping that must survive Render
+// restarts/deploys (e.g. the Telegram IDs of recently posted QR codes and the
+// consecutive bad-session counter). Never used for message history.
+
+export async function getState(stateKey) {
+  if (!stateKey) return null;
+  try {
+    const res = await client.execute({
+      sql: 'SELECT value FROM bridge_state WHERE state_key = ? LIMIT 1',
+      args: [stateKey]
+    });
+    return res.rows[0]?.value ?? null;
+  } catch (_) {
+    return null;
+  }
+}
+
+export async function setState(stateKey, value) {
+  if (!stateKey) return;
+  try {
+    await client.execute({
+      sql: `INSERT INTO bridge_state (state_key, value, updated_at)
+            VALUES (?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(state_key)
+            DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP`,
+      args: [stateKey, value == null ? null : String(value)]
+    });
+  } catch (err) {
+    console.warn(`Could not persist bridge state "${stateKey}":`, err.message);
+  }
+}
+
+export async function deleteState(stateKey) {
+  if (!stateKey) return;
+  try {
+    await client.execute({
+      sql: 'DELETE FROM bridge_state WHERE state_key = ?',
+      args: [stateKey]
+    });
+  } catch (_) {}
+}
+
 // ================= Chat Mappings ================= //
 
 export async function getMappingByWaId(waId) {

@@ -41,7 +41,14 @@ CREATE INDEX IF NOT EXISTS idx_msg_history_wa_id ON message_history(wa_message_i
 CREATE INDEX IF NOT EXISTS idx_msg_history_tg_id ON message_history(tg_message_id);
 CREATE INDEX IF NOT EXISTS idx_msg_history_chat ON message_history(wa_chat_id, created_at DESC);
 
--- 4. Synced WhatsApp Contacts
+-- 4. Bridge Key/Value State (QR message tracking, reconnect counters, lease/health)
+CREATE TABLE IF NOT EXISTS bridge_state (
+    state_key TEXT PRIMARY KEY,
+    value TEXT,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+-- 5. Synced WhatsApp Contacts
 CREATE TABLE IF NOT EXISTS contacts (
     wa_id TEXT PRIMARY KEY,
     name TEXT,

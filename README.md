@@ -213,8 +213,17 @@ WA_CALL_REPLY_COOLDOWN_MS=300000
 ### Safe re-link (`/relink`)
 `/relink` (or `/reset`) now resets **only the WhatsApp login session**. It never deletes
 Telegram topics, chat mappings, contacts or message history. After scanning the new QR code,
-messages continue in the exact same topics. This is also what happens automatically if WhatsApp
-logs the session out or reports a bad session.
+messages continue in the exact same topics.
+
+The bridge only clears the stored session automatically in two cases:
+
+1. WhatsApp sends an explicit **`loggedOut` (401)** — the device really was unlinked.
+2. A **`badSession` (500) / multi-device mismatch (411)** happens **three times in a row**.
+
+A single bad-session/mismatch event is often just a transient handshake or decryption
+failure (for example right after a Render restart). The bridge now keeps the stored session
+and retries it, instead of wiping it and asking you to scan again while your phone still
+shows the device as linked.
 
 > A full wipe is intentionally not available from a chat command, so a mistyped command can
 > never destroy your existing Telegram archive.
@@ -233,7 +242,17 @@ logs the session out or reports a bad session.
 ### If `/status` shows "Replaced by another instance"
 This means another running copy of the bridge connected with the same WhatsApp session
 (for example, a local `npm start` while Render is also running). Stop the duplicate instance.
-This guard prevents two copies from reconnecting in an endless loop.
+
+Connection-replaced (`440`) is also normal for a few seconds during a Render deploy:
+the old and new containers briefly overlap. The bridge no longer parks itself forever in
+that state — it retries with a long backoff, so the new deploy takes over automatically
+once the old container exits.
+
+### Pairing QR limits
+The pairing QR rotates every ~20 seconds. The bridge edits the newest QR message in place
+and tracks the message IDs in Turso, so after a restart it can still edit or delete them.
+At most **3** QR messages are kept in the General topic, and all of them are deleted as
+soon as the connection opens.
 
 ### If reconnects loop with reason code `405` and no QR appears
 `405` means WhatsApp refused the handshake because the advertised WhatsApp Web client

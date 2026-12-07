@@ -25,7 +25,10 @@ import {
   updateMappingName,
   getContactsWithPhone,
   updateContactLid,
-  hasProfileCardBeenPinned
+  hasProfileCardBeenPinned,
+  getState,
+  setState,
+  deleteState
 } from './db.js';
 import { sanitizeTopicName, downloadWaMedia, getProfilePictureBuffer, unwrapWaMessage, parseVCard } from './media.js';
 
@@ -40,6 +43,94 @@ let lastRelinkTime = 0;
 let lastAnnounceTime = 0;
 let reconnectTimer = null;
 let reconnectAttempts = 0;
+
+// ================= QR MESSAGE TRACKING ================= //
+// A pairing QR rotates roughly every 20 seconds. We only ever want a couple of
+// them visible in Telegram, never a wall of them. The message IDs are persisted
+// in Turso because the process restarts often on Render; without that, every
+// restart posts a brand-new QR it can no longer edit or delete.
+const MAX_VISIBLE_QR_MESSAGES = 3;
+const QR_IDS_STATE_KEY = 'recent_qr_message_ids';
+const BAD_SESSION_COUNT_STATE_KEY = 'wa_bad_session_count';
+
+let recentQrMessageIds = [];
+let qrIdsHydrated = false;
+let qrHydrationPromise = null;
+let pendingQrRender = null;
+let qrRenderRunning = false;
+
+async function hydrateQrMessageIds() {
+  if (qrIdsHydrated) return;
+  if (qrHydrationPromise) return qrHydrationPromise;
+
+  qrHydrationPromise = (async () => {
+    try {
+      const raw = await getState(QR_IDS_STATE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          recentQrMessageIds = parsed
+            .map(Number)
+            .filter(n => Number.isInteger(n) && n > 0);
+        }
+      }
+    } catch (_) {
+    } finally {
+      qrIdsHydrated = true;
+      qrHydrationPromise = null;
+    }
+  })();
+
+  return qrHydrationPromise;
+}
+
+async function persistQrMessageIds() {
+  try {
+    await setState(QR_IDS_STATE_KEY, JSON.stringify(recentQrMessageIds));
+  } catch (_) {}
+}
+
+async function deleteQrMessage(bot, groupId, messageId) {
+  if (!bot || !groupId || !messageId) return;
+  try {
+    await bot.telegram.deleteMessage(groupId, messageId);
+  } catch (_) {}
+}
+
+async function pruneQrMessages(bot, groupId) {
+  while (recentQrMessageIds.length > MAX_VISIBLE_QR_MESSAGES) {
+    const oldId = recentQrMessageIds.shift();
+    await deleteQrMessage(bot, groupId, oldId);
+  }
+  await persistQrMessageIds();
+}
+
+async function clearAllQrMessages(bot, groupId) {
+  const ids = new Set(recentQrMessageIds);
+  if (connectionStatus.qrMessageId) ids.add(connectionStatus.qrMessageId);
+
+  recentQrMessageIds = [];
+  connectionStatus.qrMessageId = null;
+  await persistQrMessageIds();
+
+  for (const id of ids) {
+    await deleteQrMessage(bot, groupId, id);
+  }
+}
+
+async function getBadSessionCount() {
+  const raw = await getState(BAD_SESSION_COUNT_STATE_KEY);
+  const count = Number(raw);
+  return Number.isFinite(count) && count > 0 ? count : 0;
+}
+
+async function setBadSessionCount(count) {
+  if (!count) {
+    await deleteState(BAD_SESSION_COUNT_STATE_KEY);
+    return;
+  }
+  await setState(BAD_SESSION_COUNT_STATE_KEY, count);
+}
 
 // Last WhatsApp Web protocol version that we know was accepted by the server.
 // Cached so a transient failure of the live lookup does not fall back to an
@@ -1350,6 +1441,123 @@ export async function initWhatsApp({
       }
     });
 
+    /**
+     * Render the current pairing QR into Telegram.
+     *
+     * Picks the newest known QR message and edits it in place. Only when that
+     * message can no longer be edited (deleted, or older than Telegram's 48h
+     * edit window) do we post a replacement. After every post we prune so no
+     * more than MAX_VISIBLE_QR_MESSAGES remain, even across process restarts.
+     */
+    const renderQrToTelegram = async (qrString) => {
+      // The session may have opened while this render was queued. Never post a
+      // QR (or resurrect a deleted one) once we are actually connected.
+      if (connectionStatus.connected && !connectionStatus.needsRelink) {
+        pendingQrRender = null;
+        return;
+      }
+
+      await hydrateQrMessageIds();
+      latestQrString = qrString;
+
+      const qrBuffer = await QRCode.toBuffer(qrString, { width: 400, margin: 2 });
+      latestQrBuffer = qrBuffer;
+
+      // Render ASCII QR in terminal / console for instant scan
+      try {
+        const terminalQr = await QRCode.toString(qrString, { type: 'terminal', small: true });
+        console.log('\n' + terminalQr);
+        console.log('📱 Scan the QR code above or view at https://kezzy.onrender.com/qr to link WhatsApp.\n');
+      } catch (_) {}
+
+      const captionText = '📱 <b>Link WhatsApp:</b>\nScan this QR code in <b>WhatsApp > Linked Devices</b> to start the bridge.\n\n🌐 <b>Live Web View:</b> https://kezzy.onrender.com/qr';
+
+      let targetId = recentQrMessageIds[recentQrMessageIds.length - 1] || connectionStatus.qrMessageId || null;
+
+      if (targetId) {
+        try {
+          await retryTelegramCall(async () => {
+            await bot.telegram.editMessageMedia(
+              groupId,
+              targetId,
+              undefined,
+              {
+                type: 'photo',
+                media: { source: qrBuffer, filename: 'qr.png' },
+                caption: captionText,
+                parse_mode: 'HTML'
+              }
+            );
+          }, 2, 800);
+          connectionStatus.qrMessageId = targetId;
+          await pruneQrMessages(bot, groupId);
+          return;
+        } catch (editErr) {
+          console.warn('Could not edit existing QR message, replacing it:', editErr.message);
+          await deleteQrMessage(bot, groupId, targetId);
+          recentQrMessageIds = recentQrMessageIds.filter(id => id !== targetId);
+          if (connectionStatus.qrMessageId === targetId) connectionStatus.qrMessageId = null;
+          await persistQrMessageIds();
+        }
+      }
+
+      // Send fresh photo with retry and native multipart upload fallback
+      let sent = null;
+      try {
+        sent = await retryTelegramCall(async () => {
+          return await bot.telegram.sendPhoto(
+            groupId,
+            { source: qrBuffer, filename: 'qr.png' },
+            getTopicExtra(generalTopicId, {
+              caption: captionText,
+              parse_mode: 'HTML'
+            })
+          );
+        }, 2, 800);
+      } catch (telegrafErr) {
+        console.warn('Telegraf QR upload failed, falling back to native multipart upload:', telegrafErr.message);
+        sent = await uploadTelegramMedia('sendPhoto', {
+          chatId: groupId,
+          topicId: generalTopicId,
+          caption: captionText,
+          parseMode: 'HTML'
+        }, qrBuffer, 'qr.png', 'photo').catch(e => {
+          console.error('Native QR upload error:', e.message);
+          return null;
+        });
+      }
+
+      if (sent?.message_id) {
+        recentQrMessageIds.push(sent.message_id);
+        connectionStatus.qrMessageId = sent.message_id;
+        await persistQrMessageIds();
+        await pruneQrMessages(bot, groupId);
+      }
+    };
+
+    // Coalesce rapid QR rotations: only the newest QR is rendered, and renders
+    // never overlap (overlapping edits were causing delete+resend storms).
+    const scheduleQrRender = (qrString) => {
+      pendingQrRender = qrString;
+      if (qrRenderRunning) return;
+      qrRenderRunning = true;
+      (async () => {
+        try {
+          while (pendingQrRender) {
+            const current = pendingQrRender;
+            pendingQrRender = null;
+            try {
+              await renderQrToTelegram(current);
+            } catch (err) {
+              console.error('Failed to send QR to Telegram after retries:', err.message);
+            }
+          }
+        } finally {
+          qrRenderRunning = false;
+        }
+      })();
+    };
+
     // Connection events (QR, Connected, Disconnected)
     sock.ev.on('connection.update', async (update) => {
       // If this socket was intentionally closed, ignore events from it
@@ -1371,81 +1579,12 @@ export async function initWhatsApp({
           return;
         }
 
+        if (pendingQrRender === qr) return;
+
         console.log('⚡ New WhatsApp QR Code generated');
         connectionStatus.needsRelink = true;
         latestQrString = qr;
-
-        try {
-          const qrBuffer = await QRCode.toBuffer(qr, { width: 400, margin: 2 });
-          latestQrBuffer = qrBuffer;
-
-          // Render ASCII QR in terminal / console for instant scan
-          try {
-            const terminalQr = await QRCode.toString(qr, { type: 'terminal', small: true });
-            console.log('\n' + terminalQr);
-            console.log('📱 Scan the QR code above or view at https://kezzy.onrender.com/qr to link WhatsApp.\n');
-          } catch (_) {}
-
-          const captionText = '📱 <b>Link WhatsApp:</b>\nScan this QR code in <b>WhatsApp > Linked Devices</b> to start the bridge.\n\n🌐 <b>Live Web View:</b> https://kezzy.onrender.com/qr';
-
-          // If we already sent a QR photo, edit it in-place using editMessageMedia to avoid socket hang ups & spam
-          if (connectionStatus.qrMessageId) {
-            try {
-              await retryTelegramCall(async () => {
-                await bot.telegram.editMessageMedia(
-                  groupId,
-                  connectionStatus.qrMessageId,
-                  undefined,
-                  {
-                    type: 'photo',
-                    media: { source: qrBuffer, filename: 'qr.png' },
-                    caption: captionText,
-                    parse_mode: 'HTML'
-                  }
-                );
-              }, 2, 800);
-              return;
-            } catch (editErr) {
-              console.warn('Could not edit existing QR message, sending a fresh one:', editErr.message);
-              try {
-                await bot.telegram.deleteMessage(groupId, connectionStatus.qrMessageId).catch(() => {});
-              } catch (_) {}
-              connectionStatus.qrMessageId = null;
-            }
-          }
-
-          // Send fresh photo with retry and native multipart upload fallback
-          let sent = null;
-          try {
-            sent = await retryTelegramCall(async () => {
-              return await bot.telegram.sendPhoto(
-                groupId,
-                { source: qrBuffer, filename: 'qr.png' },
-                getTopicExtra(generalTopicId, {
-                  caption: captionText,
-                  parse_mode: 'HTML'
-                })
-              );
-            }, 2, 800);
-          } catch (telegrafErr) {
-            console.warn('Telegraf QR upload failed, falling back to native multipart upload:', telegrafErr.message);
-            sent = await uploadTelegramMedia('sendPhoto', {
-              chatId: groupId,
-              topicId: generalTopicId,
-              caption: captionText,
-              parseMode: 'HTML'
-            }, qrBuffer, 'qr.png', 'photo').catch(e => {
-              console.error('Native QR upload error:', e.message);
-              return null;
-            });
-          }
-
-          if (sent?.message_id) {
-            connectionStatus.qrMessageId = sent.message_id;
-          }
-        } catch (err) {
-          console.error('Failed to send QR to Telegram after retries:', err.message);
-        }
+        scheduleQrRender(qr);
       }
 
       if (connection === 'open') {
@@ -1467,12 +1606,18 @@ export async function initWhatsApp({
         // Deliver anything the user sent from Telegram while we were reconnecting.
         flushWaSendQueue().catch(err => console.warn('Outbound queue flush error:', err.message));
 
-        if (connectionStatus.qrMessageId) {
-          try {
-            await bot.telegram.deleteMessage(groupId, connectionStatus.qrMessageId);
-            connectionStatus.qrMessageId = null;
-          } catch (_) {}
+        // Remove every pairing QR we posted (including ones persisted from a
+        // previous process) so they do not linger in the General topic.
+        pendingQrRender = null;
+        try {
+          await hydrateQrMessageIds();
+          await clearAllQrMessages(bot, groupId);
+        } catch (qrCleanupErr) {
+          console.warn('QR cleanup note:', qrCleanupErr.message);
         }
+
+        // A successful open means the stored session is healthy again.
+        setBadSessionCount(0).catch(() => {});
 
         // Resync Baileys app state to pull full address book and group names
         setTimeout(async () => {
@@ -1563,25 +1708,30 @@ export async function initWhatsApp({
           activeAuthCleanup = null;
         };
 
-        // If the connection was replaced by a newer session (for example a
-        // second copy of the bridge), do not reconnect in a loop. The other
-        // instance is now responsible for this WhatsApp account.
+        // If the connection was replaced by another copy of the bridge (440),
+        // the other copy is usually a Render deploy that is about to shut down.
+        // Never park this instance forever, or the new deploy can end up idle
+        // while the phone still shows the device as linked. Retry with a long
+        // backoff instead, so a deploy handover recovers automatically.
         if (isReplaced) {
           connectionStatus.replaced = true;
           connectionStatus.needsRelink = false;
           await stopAuthAdapter();
-          console.log('⚠️ Connection replaced by another copy of the bridge. This instance will stay idle to avoid a reconnect loop.');
+          reconnectAttempts++;
+          const delay = Math.min(30000 * Math.pow(1.6, Math.max(0, reconnectAttempts - 1)), 300000);
+          console.warn(`⚠️ Connection replaced by another copy of the bridge. Retrying in ${Math.round(delay / 1000)}s in case that copy is shutting down (common during deploys)...`);
+          scheduleWaReconnect(delay);
           return;
         }
 
         connectionStatus.replaced = false;
 
-        // Logged out or corrupt session: link again with a fresh QR, but keep
-        // every Telegram topic, mapping, contact and message history intact.
-        if (isLoggedOut || isBadSession) {
+        // A real logout (401) means WhatsApp revoked the linked device. Only in
+        // this case is deleting the stored auth state the correct action.
+        if (isLoggedOut) {
           connectionStatus.needsRelink = true;
           hasAnnouncedConnected = false;
-          console.log('🔴 WhatsApp session is no longer valid. Generating a fresh QR code (topics and history preserved)...');
+          console.log('🔴 WhatsApp session was logged out (device unlinked). Generating a fresh QR code (topics and history preserved)...');
           await stopAuthAdapter();
           try {
             await client.execute({
@@ -1589,6 +1739,7 @@ export async function initWhatsApp({
               args: [sessionId]
             });
           } catch (_) {}
+          await setBadSessionCount(0);
 
           await bot.telegram.sendMessage(
             groupId,
@@ -1605,10 +1756,56 @@ export async function initWhatsApp({
           return;
         }
 
+        // A "bad session" (500) or multi-device mismatch (411) is frequently a
+        // transient handshake/decryption failure, NOT a revoked device. The
+        // phone still shows the bridge as linked in this case. Wiping the auth
+        // state immediately is what forced unnecessary re-scans, so retry the
+        // stored session a few times first and only reset after repeated fails.
+        if (isBadSession) {
+          await stopAuthAdapter();
+          const consecutiveFails = (await getBadSessionCount()) + 1;
+          await setBadSessionCount(consecutiveFails);
+
+          if (consecutiveFails < 3) {
+            connectionStatus.needsRelink = false;
+            reconnectAttempts++;
+            const delay = Math.min(5000 * Math.pow(2, reconnectAttempts - 1), 60000);
+            console.warn(`⚠️ WhatsApp reported a bad session (${statusCode}). Keeping the stored session and retrying in ${Math.round(delay / 1000)}s (attempt ${consecutiveFails}/3)...`);
+            scheduleWaReconnect(delay);
+            return;
+          }
+
+          connectionStatus.needsRelink = true;
+          hasAnnouncedConnected = false;
+          console.log('🔴 WhatsApp session failed 3 times in a row. Generating a fresh QR code (topics and history preserved)...');
+          try {
+            await client.execute({
+              sql: 'DELETE FROM wa_auth_sessions WHERE session_id = ?',
+              args: [sessionId]
+            });
+          } catch (_) {}
+          await setBadSessionCount(0);
+
+          await bot.telegram.sendMessage(
+            groupId,
+            '⚠️ <b>WhatsApp needs to be linked again.</b>\n\n' +
+            '• The stored session failed repeatedly, so a fresh QR code is being generated in the General topic.\n' +
+            '• All Telegram topics, chats and message history are preserved.\n' +
+            '• Messages sent here meanwhile are queued and delivered after reconnection.',
+            getTopicExtra(generalTopicId, {
+              parse_mode: 'HTML'
+            })
+          ).catch(() => {});
+
+          scheduleWaReconnect(3000);
+          return;
+        }
+
         // WhatsApp rejected our advertised client version (405). Keep the
         // session intact and retry with a freshly resolved live version. Use a
         // slower backoff so we do not hammer WhatsApp if this ever recurs.
         if (isClientTooOld) {
+          await stopAuthAdapter();
           reconnectAttempts++;
           const delay = Math.min(15000 * Math.pow(1.25, Math.max(0, reconnectAttempts - 1)), 120000);
           console.warn(`⏳ WhatsApp rejected the client version (405). Retrying in ${Math.round(delay / 1000)}s with a freshly resolved version...`);
@@ -1616,7 +1813,10 @@ export async function initWhatsApp({
           return;
         }
 
-        // Standard network reconnect with exponential backoff
+        // Standard network reconnect with exponential backoff.
+        // Flush any pending Signal keys/creds now, so an abrupt restart during
+        // the reconnect cannot leave a partially persisted (broken) session.
+        await stopAuthAdapter();
         reconnectAttempts++;
         const delay = Math.min(3000 * Math.pow(1.5, reconnectAttempts - 1), 15000);
         console.log(`🔄 Attempting WhatsApp reconnection in ${Math.round(delay / 1000)}s (attempt ${reconnectAttempts})...`);
@@ -2902,8 +3102,10 @@ export async function relinkWhatsApp({ client, sessionId = 'main_wa_session', bo
   connectionStatus.replaced = false;
   latestQrString = null;
   latestQrBuffer = null;
+  pendingQrRender = null;
   storageTopicId = null;
   reconnectAttempts = 0;
+  await setBadSessionCount(0);
 
   // 3. Clear ONLY the WhatsApp authentication session.
   // Telegram topics, chat mappings, contacts and message history are kept:

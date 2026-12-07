@@ -17,6 +17,8 @@ export async function useTursoAuthState(client, sessionId = 'main_wa_session') {
   let credsDirty = false;
   let isFlushing = false;
   let isCleanedUp = false;
+  let flushTimer = null;
+  let flushRequested = false;
 
   // 1. Fetch credentials from Turso on startup
   const credsRes = await client.execute({
@@ -27,20 +29,53 @@ export async function useTursoAuthState(client, sessionId = 'main_wa_session') {
   let creds;
   if (credsRes.rows.length > 0) {
     creds = JSON.parse(credsRes.rows[0].value, BufferJSON.reviver);
+    // Presence-only diagnostic (never log key material). If this says
+    // registered: false while a QR keeps appearing, the stored row is empty or
+    // was reset, not a network problem.
+    console.log(`🔐 Loaded stored WhatsApp session from Turso (registered: ${creds?.registered === true}).`);
   } else {
     creds = initAuthCreds();
+    console.log('🔐 No stored WhatsApp session found in Turso; a pairing QR will be generated.');
   }
 
+  // Coalesce writes: flush shortly after a change instead of waiting for the
+  // periodic sweep. This shrinks the window where an abrupt Render restart can
+  // lose the newest keys and leave a partially persisted (broken) session.
+  let flushToTurso;
+  const scheduleFlush = (delay = 50) => {
+    if (isCleanedUp || flushTimer) return;
+    flushTimer = setTimeout(() => {
+      flushTimer = null;
+      Promise.resolve(flushToTurso()).catch(() => {});
+    }, delay);
+    if (typeof flushTimer.unref === 'function') flushTimer.unref();
+  };
+
+  // Wait for an in-flight flush to finish (used during shutdown/cleanup so we
+  // never clear the pending queue while a batch is still being written).
+  const waitForFlushIdle = async (maxMs = 8000) => {
+    const startedAt = Date.now();
+    while (isFlushing && Date.now() - startedAt < maxMs) {
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+  };
+
   // Serialized background flush worker
-  const flushToTurso = async (force = false) => {
-    if ((isCleanedUp && !force) || isFlushing) return;
+  flushToTurso = async (force = false) => {
+    if (isFlushing) {
+      // A flush is already in flight; make sure the worker runs again so this
+      // newly queued change is not skipped.
+      flushRequested = true;
+      return;
+    }
+    if (isCleanedUp && !force) return;
     if (!credsDirty && pendingKeyWrites.size === 0) return;
 
     isFlushing = true;
     try {
-      // 1. Flush creds if dirty
+      // 1. Flush creds if dirty. Keep the dirty flag set until the write
+      // succeeds, otherwise a transient Turso error would drop the update.
       if (credsDirty) {
-        credsDirty = false;
         const serializedCreds = JSON.stringify(creds, BufferJSON.replacer);
         await client.execute({
           sql: `INSERT INTO wa_auth_sessions (session_id, key_id, value, updated_at)
@@ -49,6 +84,7 @@ export async function useTursoAuthState(client, sessionId = 'main_wa_session') {
                 DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP`,
           args: [sessionId, serializedCreds]
         });
+        credsDirty = false;
       }
 
       // 2. Flush pending keys in batches of up to 150 statements
@@ -90,10 +126,15 @@ export async function useTursoAuthState(client, sessionId = 'main_wa_session') {
       }
     } finally {
       isFlushing = false;
+      if (flushRequested && !isCleanedUp) {
+        flushRequested = false;
+        scheduleFlush(25);
+      }
     }
   };
 
-  const flushInterval = setInterval(flushToTurso, 800);
+  // Safety-net sweep in case a scheduled flush was suppressed or failed.
+  const flushInterval = setInterval(() => flushToTurso(), 1000);
   flushInterval.unref();
 
   return {
@@ -181,12 +222,14 @@ export async function useTursoAuthState(client, sessionId = 'main_wa_session') {
               }
             }
           }
+          // Flush almost immediately; the periodic sweep remains a safety net.
+          scheduleFlush(50);
         }
       }
     },
     saveCreds: async () => {
-      credsDirty = true;
       if (isCleanedUp) return;
+      credsDirty = true;
       try {
         const serializedCreds = JSON.stringify(creds, BufferJSON.replacer);
         await client.execute({
@@ -206,18 +249,28 @@ export async function useTursoAuthState(client, sessionId = 'main_wa_session') {
       while ((pendingKeyWrites.size > 0 || credsDirty) && loops < 20) {
         loops++;
         await flushToTurso(true);
+        await waitForFlushIdle();
       }
     },
     cleanup: async () => {
       clearInterval(flushInterval);
+      if (flushTimer) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
       try {
         let loops = 0;
         while ((pendingKeyWrites.size > 0 || credsDirty) && loops < 20) {
           loops++;
           await flushToTurso(true);
+          await waitForFlushIdle();
         }
       } catch (_) {}
       isCleanedUp = true;
+      if (flushTimer) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
       memoryCache.clear();
       pendingKeyWrites.clear();
       credsDirty = false;
